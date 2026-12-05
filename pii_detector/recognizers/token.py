@@ -20,13 +20,15 @@ def _entropy(s: str) -> float:
 
 _TOKEN_MARKERS = [
     'токен', 'ключ', 'пароль', 'секрет', 'подтвержд', 'активац', 'авторизац',
-    'token', 'key', 'secret', 'api', 'bearer', 'access',
+    'token', 'key', 'secret', 'bearer', 'access',
     'refresh', 'authorization', 'credentials', 'auth', 'confirm',
     'password', 'passphrase',
 ]
 _STRONG_MARKERS = [
     'токен:', 'ключ:', 'token:', 'secret:', 'api_key:', 'bearer ', 'api key:', 'api token:',
 ]
+# The name "api" is meaningful when it labels this value, including in JSON.
+_API_FIELD = re.compile(r"""(?<![\w./-])api["']?[ \t]*[:=][ \t]*["']?\Z""", re.IGNORECASE)
 _OTP_MARKERS = ['код', 'code', 'подтвержд', 'confirm', 'активац', 'otp', 'пин', 'pin']
 _ANTI_OTP = ['паспорт', 'серия', 'номер карты', 'карта', 'руб', '₽', 'списали', 'платёж']
 
@@ -37,7 +39,13 @@ def _ctx(text: str, start: int, end: int, window: int = 60) -> str:
 
 def _has_token_ctx(text: str, start: int, end: int) -> bool:
     c = _ctx(text, start, end)
-    return any(m in c for m in _TOKEN_MARKERS)
+    if any(m in c for m in _TOKEN_MARKERS):
+        return True
+    before = text[max(0, start - 60):start]
+    if _API_FIELD.search(before):
+        return True
+    # In a URL, distinguish user:password@host from a host named api with a port.
+    return before.lower().endswith("://api:") and text[end:end + 1] == "@"
 
 
 def _has_strong_ctx(text: str, start: int, end: int) -> bool:
@@ -67,7 +75,29 @@ _SPECIFIC: list[tuple[re.Pattern, float]] = [
 
 # ── Type 2: высокоэнтропийные Latin-строки ────────────────────────────────────
 # Включает: Latin + digits + base64-padding (+/=) + разделители (-_) + точки (dot-sep токены)
-_CAND_RE = re.compile(r'[A-Za-z0-9+/=_\-]+(?:\.[A-Za-z0-9+/=_\-]+)*')
+# For compact api=value, exclude the field name from the span but include
+# trailing '=' characters when the secret is base64-padded.
+_CAND_RE = re.compile(
+    r'(?:(?<![\w./-])(?i:api)=)?'
+    r'(?P<value>[A-Za-z0-9+/=_\-]+(?:\.[A-Za-z0-9+/=_\-]+)*)'
+)
+
+_HASH_LENGTHS = {32, 40, 56, 64, 96, 128}
+_HEX_RE = re.compile(r'[0-9a-fA-F]+')
+_HASH_LABEL = (
+    r'(?:md5|sha(?:1|224|256|384|512)|digest|checksum|commit|hash|'
+    r'коммит(?:а|у|ом|е)?|х[эе]ш(?:а|у|ем|е)?)'
+    r'(?:[ \t]+(?:образа|файла|коммита))?'
+)
+_HASH_BEFORE = re.compile(rf'\b{_HASH_LABEL}[ \t]*:?[ \t]*\Z', re.IGNORECASE)
+_HASH_AFTER = re.compile(rf'[ \t]*\([ \t]*{_HASH_LABEL}[ \t]*\)', re.IGNORECASE)
+
+
+def _is_labelled_hash(text: str, start: int, end: int) -> bool:
+    if end - start not in _HASH_LENGTHS or not _HEX_RE.fullmatch(text, start, end):
+        return False
+    return bool(_HASH_BEFORE.search(text, max(0, start - 40), start)
+                or _HASH_AFTER.match(text, end))
 
 _NO_CTX = (3.5, 32)  # (min_entropy, min_len) без контекста
 _CTX = (3.3, 16)  # с контекстом
@@ -108,17 +138,19 @@ class TokenRecognizer(EntityRecognizer):
 
         # Type 2: высокоэнтропийные Latin-строки
         for m in _CAND_RE.finditer(text):
-            span = (m.start(), m.end())
+            span = m.span('value')
             if span in seen:
                 continue
-            candidate = m.group()
-            has_ctx = _has_token_ctx(text, m.start(), m.end())
+            candidate = m.group('value')
+            has_ctx = _has_token_ctx(text, *span)
             min_ent, min_len = _CTX if has_ctx else _NO_CTX
             if len(candidate) < min_len or _entropy(candidate) < min_ent:
                 continue
-            score = 0.90 if _has_strong_ctx(text, m.start(), m.end()) else 0.75 if has_ctx else 0.65
+            if not has_ctx and _is_labelled_hash(text, *span):
+                continue
+            score = 0.90 if _has_strong_ctx(text, *span) else 0.75 if has_ctx else 0.65
             seen.add(span)
-            results.append(RecognizerResult("TOKEN", m.start(), m.end(), score))
+            results.append(RecognizerResult("TOKEN", *span, score))
 
         # Type 3: OTP — только при строгом контексте
         for m in _OTP_RE.finditer(text):
