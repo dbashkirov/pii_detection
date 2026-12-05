@@ -6,6 +6,31 @@ from litellm.proxy.guardrails.guardrail_hooks.presidio import (
 )
 
 
+class _NumberedTokens(dict):
+    """LiteLLM's label-to-original map, with a request-local index for masking."""
+
+    def __init__(self, existing):
+        super().__init__(existing)
+        self.by_value = {
+            (label[1:].rsplit("_", 1)[0], original): label
+            for label, original in self.items()
+        }
+        self.next_number = len(self) + 1
+
+    def label_for(self, kind, value):
+        key = (kind, value)
+        label = self.by_value.get(key)
+        if label is None:
+            while True:
+                label = f"<{kind}_{self.next_number}>"
+                self.next_number += 1
+                if label not in self:
+                    break
+            self[label] = value
+            self.by_value[key] = label
+        return label
+
+
 class DialogPresidio(OPTIONAL_PresidioPIIMasking):
     async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
         # On the generic response path LiteLLM would scan the reply again
@@ -20,29 +45,16 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
         data = request_data if request_data is not None else {}
         if data.get("metadata") is None:
             data["metadata"] = {}
-        tokens = data["metadata"].setdefault("pii_tokens", {})
-        # Rebuild the lookup from the native restoration map. No PII is stored
-        # on the callback instance, which is shared by concurrent requests.
-        by_value = {
-            (label[1:].rsplit("_", 1)[0], original): label
-            for label, original in tokens.items()
-        }
+        tokens = data["metadata"].get("pii_tokens")
+        if not isinstance(tokens, _NumberedTokens):
+            tokens = _NumberedTokens(tokens or {})
+            data["metadata"]["pii_tokens"] = tokens
         parts = []
         end = 0
-        number = len(tokens) + 1
         for span in _resolve_overlapping_spans(_analyze_items(analyze_results)):
             kind = span.entity_type
             value = text[span.start:span.end]
-            key = (kind, value)
-            if key not in by_value:
-                label = f"<{kind}_{number}>"
-                while label in tokens:
-                    number += 1
-                    label = f"<{kind}_{number}>"
-                tokens[label] = value
-                by_value[key] = label
-                number += 1
-            parts.extend((text[end:span.start], by_value[key]))
+            parts.extend((text[end:span.start], tokens.label_for(kind, value)))
             end = span.end
             masked_entity_count[kind] = masked_entity_count.get(kind, 0) + 1
         parts.append(text[end:])

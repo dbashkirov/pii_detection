@@ -90,6 +90,22 @@ class DialogLabels(unittest.IsolatedAsyncioTestCase):
         await self.apply(["Понял."], data, "request")
         self.assertEqual(await self.apply([ENGINEER], data, "response"), [ENGINEER])
 
+    async def test_numbering_does_not_reindex_previous_values(self):
+        class CountedName(str):
+            hashes = 0
+
+            def __hash__(self):
+                self.hashes += 1
+                return super().__hash__()
+
+        previous = CountedName(ENGINEER)
+        data = {"model": "echo", "metadata": {"pii_tokens": {"<NAME_1>": previous}}}
+        self.assertEqual(await self.apply([ENGINEER], data, "request"), ["<NAME_1>"])
+        previous.hashes = 0
+        self.assertEqual(await self.apply([LEAD, "user@example.ru", LEAD], data, "request"),
+                         ["<NAME_2>", "<EMAIL_3>", "<NAME_2>"])
+        self.assertEqual(previous.hashes, 0)
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
