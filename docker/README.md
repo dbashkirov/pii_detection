@@ -7,8 +7,8 @@
 ```
 [Open WebUI  :3000]  ──►  [LiteLLM  :4000]  ──►  [Ollama  :11434]
                                   │
-                    [нативный Presidio guardrail]
-                    (встроен в LiteLLM)
+                    [Presidio guardrail]
+                    (метки на весь запрос)
                                   │ HTTP  (Presidio REST API)
                           [pii-service  :5001]
                           HybridPIIDetector
@@ -18,7 +18,7 @@
 | Сервис          | Роль                                                                 |
 |-----------------|----------------------------------------------------------------------|
 | **Open WebUI**  | Браузерный чат-интерфейс                                             |
-| **LiteLLM**     | OpenAI-совместимый прокси с нативным Presidio PII-guardrail          |
+| **LiteLLM**     | OpenAI-совместимый прокси с Presidio и нумерацией меток на весь запрос |
 | **pii-service** | FastAPI-обёртка над `HybridPIIDetector`, реализует Presidio REST API |
 | **Ollama**      | Локальный LLM-сервер (`gemma3:4b`)                                   |
 | **PostgreSQL**  | База данных LiteLLM UI — логи запросов, управление ключами           |
@@ -189,7 +189,7 @@ docker compose down -v
 # 2. Перезапустить только litellm:
 docker compose restart litellm
 
-# Обновить LiteLLM до последней версии
+# После изменения версии и digest LiteLLM в docker-compose.yml
 docker compose pull litellm && docker compose up -d litellm
 
 # Пересобрать pii-service после изменений в pii_detector/

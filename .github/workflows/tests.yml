@@ -9,6 +9,18 @@ permissions:
   contents: read
 
 jobs:
+  dialog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check dialog labels in the configured LiteLLM image
+        working-directory: docker
+        run: >-
+          docker compose run --rm --no-deps -T
+          -v "$PWD/tests/dialog_labels.py:/tmp/dialog_labels.py:ro"
+          --entrypoint python litellm /tmp/dialog_labels.py /app/litellm_config.yaml
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30

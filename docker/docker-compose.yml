@@ -74,7 +74,7 @@ services:
 
   # ── LiteLLM — прокси с нативным Presidio PII-guardrail ──────────────────
   litellm:
-    image: ghcr.io/berriai/litellm:main-stable
+    image: ghcr.io/berriai/litellm:v1.112.2@sha256:3c608333c550304e7fbfa2bcfc0cb9d6a901bba99d9b797d0ea1e3dcb268ed6f
     container_name: pii_litellm
     restart: unless-stopped
     depends_on:
@@ -88,6 +88,7 @@ services:
       - "4000:4000"
     volumes:
       - ./litellm_config.yaml:/app/litellm_config.yaml:ro
+      - ./dialog_presidio.py:/app/dialog_presidio.py:ro
     environment:
       - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY}
       - UI_USERNAME=${UI_USERNAME:-admin}

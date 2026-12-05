@@ -12,7 +12,7 @@ model_list:
 guardrails:
   - guardrail_name: "pii-filter"
     litellm_params:
-      guardrail: presidio
+      guardrail: dialog_presidio.DialogPresidio
       mode: "pre_call"
       default_on: true
 
@@ -21,11 +21,6 @@ guardrails:
       presidio_anonymizer_api_base: "http://pii-service:5001"
 
       presidio_language: "en"
-
-      # Применять только к входящим запросам (не к ответам LLM).
-      # Без этого LiteLLM создаёт дополнительный post_call callback apply_to_output,
-      # который перемаскирует ответ после deanonymization и ломает обратную подстановку.
-      presidio_filter_scope: "input"
 
       # ── Политика фильтрации ───────────────────────────────────────────────
       # Задаётся один раз до запуска. Допустимые значения для каждой сущности:

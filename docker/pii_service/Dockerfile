@@ -5,9 +5,6 @@ WORKDIR /app
 COPY docker/pii_service/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# spaCy 3.8.x —────────────────────────────────────────────────────────────────
-RUN pip install --no-cache-dir "spacy>=3.8.0,<3.9.0"
-
 # curl нужен для healthcheck в docker-compose
 RUN apt-get update && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/*
