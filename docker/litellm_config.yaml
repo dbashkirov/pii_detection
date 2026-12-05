@@ -21,6 +21,8 @@ guardrails:
       presidio_anonymizer_api_base: "http://pii-service:5001"
 
       presidio_language: "en"
+      # Send each admitted text intact. The PII service owns the NLP windows.
+      presidio_analyze_chunk_size_bytes: 16777216
 
       # ── Политика фильтрации ───────────────────────────────────────────────
       # Задаётся один раз до запуска. Допустимые значения для каждой сущности:

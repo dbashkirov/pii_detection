@@ -1,4 +1,5 @@
 """Use one numbered Presidio label per exact value and entity type in a request."""
+from litellm.exceptions import GuardrailRaisedException
 from litellm.proxy.guardrails.guardrail_hooks.presidio import (
     OPTIONAL_PresidioPIIMasking,
     _analyze_items,
@@ -32,6 +33,14 @@ class _NumberedTokens(dict):
 
 
 class DialogPresidio(OPTIONAL_PresidioPIIMasking):
+    async def _analyze_text_chunked(self, text, presidio_config, request_data):
+        # Splitting here could bypass the service limit and hide a token boundary.
+        raise GuardrailRaisedException(
+            guardrail_name=self.guardrail_name,
+            message="Text exceeds the PII transport limit",
+            should_wrap_with_default_message=False,
+        )
+
     async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
         # On the generic response path LiteLLM would scan the reply again
         # when there are no input labels to restore.

@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Длинные документы · реализация #8</title>
+<style>
+*{box-sizing:border-box}body{max-width:1080px;margin:auto;padding:20px;font:16px/1.5 system-ui,sans-serif;background:#f4f4ef;color:#19363a}header,section{padding:clamp(16px,3vw,30px);border-radius:12px}header{background:#173f43;color:white}header p{margin:0;color:#d3e2de}h1,h2{line-height:1.16;margin:.3em 0}section{background:white;border:1px solid #d5ded8;margin:14px 0}nav{display:flex;flex-wrap:wrap;gap:7px;margin:12px 0}nav a{border:1px solid #aebfb7;border-radius:6px;padding:7px 12px;text-decoration:none;background:white}nav a[aria-current]{background:#12665a;color:white}a{color:#116577}table{border-collapse:collapse;width:100%;margin:1em 0}th,td{text-align:left;padding:8px;vertical-align:top;border-bottom:1px solid #d7dfdc}th{background:#ecf2ee}code{overflow-wrap:anywhere}pre{padding:10px;background:#edf3f0;white-space:pre-wrap;overflow-wrap:anywhere}li{margin:6px 0}.scroll{overflow-x:auto}@media print{[hidden]{display:block}nav{display:none}}
+</style><body><header><p>PII Detection · dev · 6 декабря 2026</p><h1>Длинные документы без OOM</h1><p>Issue #8 · проверка сервиса и интеграции с LiteLLM 1.112.2</p></header>
+<nav aria-label="Разделы"><a href="#measure">Замеры</a><a href="#contract">Контракт</a><a href="#cases">Регрессии</a></nav>
+<section id="measure"><h2>Пик памяти на реальных запросах</h2>
+<p>На исходном образе <code>ed8bcc4</code> документ в миллион символов привёл к закрытию HTTP-соединения и <code>OOMKilled=true</code> при лимите 2 ГиБ. В итоговом образе тот же сценарий завершился за 13,50 с. В обоих случаях использовался отдельный контейнер.</p>
+<div class="scroll"><table><thead><tr><th>Символов × клиентов</th><th>Лимит</th><th>Пик, МиБ</th><th>Время группы, с</th><th>Найдено email на документ</th></tr></thead><tbody>
+<tr><td>50 000 × 1</td><td>2 ГиБ</td><td>1019,36</td><td>0,72</td><td>7 / 7</td></tr>
+<tr><td>200 000 × 1</td><td>2 ГиБ</td><td>1020,18</td><td>2,72</td><td>23 / 23</td></tr>
+<tr><td>500 000 × 1</td><td>2 ГиБ</td><td>1018,96</td><td>6,78</td><td>53 / 53</td></tr>
+<tr><td>1 000 000 × 1</td><td>2 ГиБ</td><td>1019,66</td><td>13,50</td><td>103 / 103</td></tr>
+<tr><td>1 000 000 × 2</td><td>6 ГиБ</td><td>1020,68</td><td>27,67</td><td>103 / 103 у каждого</td></tr></tbody></table></div>
+<p>В каждой строке события OOM, убийства процессов и рестарты — 0. Сервис распознал контрольное ФИО после нагрузки. На одном клиенте прирост пика от 50 тыс. до 1 млн символов составил 0,30 МиБ при проектном допуске 128 МиБ.</p>
+<p>Каждая точка — отдельный запуск, Linux cgroup v2, swap отключён. Перед замером загружена модель и выполнен короткий запрос. Пик относится ко всему контейнеру с момента запуска; время — от старта группы HTTP-запросов до получения всех результатов, без генерации LLM. Один активный слот обслуживал два одновременных клиента по очереди. Это измерение длинного документа; p95 по растущему диалогу относится к этапу кэширования.</p>
+<h3>Воспроизведение из корня dev</h3><pre>docker build -t pii-issue8:dev -f docker/pii_service/Dockerfile .
+python docker/tests/issue8_resources.py pii-issue8:dev --gateway-image ghcr.io/berriai/litellm:v1.112.2@sha256:3c608333c550304e7fbfa2bcfc0cb9d6a901bba99d9b797d0ea1e3dcb268ed6f</pre>
+<p>Итоговый образ сервиса <code>sha256:8dc325e4180e84aea29e3fa64e133edee7b4d085f373029b5b064788f841306b</code>. Профиль проверяет конкретные глобальные позиции всех ожидаемых адресов. <a href="../docker/tests/issue8_resources.py">Код измерения</a></p></section>
+<section id="contract"><h2>Кто обрабатывает запрос</h2><ol>
+<li><b>LiteLLM.</b> Одно текстовое поле целиком передаётся в PII-сервис. Порог транспорта — 16 МиБ для JSON-экранированного текста. При превышении guardrail прекращает запрос до передачи провайдеру.</li>
+<li><b>Приём в сервис.</b> До разбора JSON резервируется объявленная длина тела; без Content-Length резервируется максимум и подсчитываются реально полученные байты. Слишком большое тело получает 413. Исчерпанный бюджет запросов, байтов или времени ожидания даёт 503.</li>
+<li><b>Распознавание.</b> Сервис выбирает границы между словами и даёт соседний контекст. Неразрывный фрагмент, который невозможно вместить в полезное окно, получает 413. Предел относится ко всему фрагменту, включая прилегающую пунктуацию. Отключение клиента проверяется в очереди и между окнами; уже идущий синхронный вызов завершается.</li>
+<li><b>Результат.</b> /analyze выдаёт типы, score и полуоткрытые координаты в кодовых точках исходной строки после успешной обработки всего текста. При объединении вложенных диапазонов одного типа сохраняется полный. Стоимость сортировки — O(R log R) для R находок длинного сообщения. /anonymize принимает завершённый список, включая пустой; при отсутствии поля выполняет тот же оконный анализ.</li></ol>
+<div class="scroll"><table><thead><tr><th>Переменная сервиса</th><th>По умолчанию, на процесс</th></tr></thead><tbody>
+<tr><td>PII_WINDOW_CHARS / PII_OVERLAP_CHARS</td><td>12 000 полезных символов и до 1024 с каждой стороны. Максимум входа NLP — 14 048 символов.</td></tr>
+<tr><td>PII_MAX_BODY_BYTES / PII_MAX_INFLIGHT_BYTES</td><td>16 МиБ на HTTP-тело, 32 МиБ зарезервированных тел суммарно. Это бюджет входных байтов; фактическая память дополнительно включает модель, JSON-объекты и результат.</td></tr>
+<tr><td>PII_MAX_ACTIVE / PII_MAX_QUEUED</td><td>1 работающий запрос и до 4 дополнительных принятых запросов.</td></tr>
+<tr><td>PII_QUEUE_TIMEOUT_SECONDS</td><td>60 с ожидания слота после разбора тела.</td></tr></tbody></table></div>
+<p>В этом этапе единица обработки — текстовое поле текущего запроса. Для межходового повторного использования результатов нужен следующий этап: кэш ревизий сообщения. <a href="dialog_cache_design.html">Архитектура диалога</a></p></section>
+<section id="cases"><h2>Какие поломки теперь ловим</h2>
+<p>Полный локальный прогон: 75 тестов pytest, включая порог качества на 1810 текстах pii-bench. В закреплённом образе LiteLLM прошли 5 тестов; отдельно успешно проверен сквозной запрос с реальной моделью PII и фиксированным эхом. Предупреждения pytest относятся к используемым библиотекам.</p>
+<table><thead><tr><th>Сбой</th><th>Наблюдаемое условие</th></tr></thead><tbody>
+<tr><td>Документ целиком попадает в NLP</td><td>Ограничение фактической длины вызова; отдельный ресурсный тест с настоящей моделью воспроизводит исходный OOM и проверяет восстановление после нагрузки.</td></tr>
+<tr><td>На следующем уровне транспорта уже потерялся стык</td><td>Поле в 500 022 символа отправлялось как два запроса. Теперь ожидается один полный HTTP-запрос. Сквозная проверка также пропускает email через настоящий сервис и возвращает точный текст после обратной подстановки.</td></tr>
+<tr><td>Фамилия осталась открытой</td><td>В первой реализации окна выдали [42,46) вместо [42,55). Подсказка справа позволяет второму окну распознать «Анна Соколова» целиком; в результате должен остаться полный диапазон.</td></tr>
+<tr><td>Повторный анализ чистого сообщения</td><td>Явный analyzer_results=[] в /anonymize возвращает исходный текст с нулём вызовов NLP.</td></tr>
+<tr><td>Съеденная запятая, сдвинутые позиции, повреждённый токен</td><td>Проверяются ФИО, телефон, email и JWT, начало и конец документа, Unicode, каждый номинальный срез тестового email и предельная длина непрерывного фрагмента.</td></tr>
+<tr><td>Отключившийся клиент продолжает занимать слот</td><td>Проверяются активный и ожидающий запросы, разрыв реального TCP-соединения и успешный следующий запрос. Учитываются лимиты для потоковой загрузки без Content-Length и совокупный бюджет байтов.</td></tr></tbody></table>
+<p><a href="dialog_acceptance.html#chunks">Каталог приёмки, W01–W07</a> · <a href="../tests/test_processing.py">HTTP-контракты и отмена</a> · <a href="../tests/test_service.py">Проверки с реальной моделью</a> · <a href="../docker/tests/dialog_labels.py">Тесты LiteLLM</a></p></section>
+<script>
+function show(){
+  const tabs=[...document.querySelectorAll('nav a')];
+  const hash=tabs.some(a=>a.hash===location.hash)?location.hash:'#measure';
+  for(const a of tabs){
+    document.querySelector(a.hash).hidden=a.hash!==hash;
+    if(a.hash===hash)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');
+  }
+}
+addEventListener('hashchange',show);show();
+</script></body></html>

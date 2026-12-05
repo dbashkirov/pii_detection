@@ -3,8 +3,11 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Any, List, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict
+from starlette.concurrency import run_in_threadpool
+
+from docker.pii_service.processing import AdmissionMiddleware, Processing
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s — %(message)s")
 logger = logging.getLogger("pii-service")
@@ -65,6 +68,7 @@ _detector = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _detector
+    app.state.processing = Processing()
     model_path = os.environ.get("PII_SPACY_MODEL_PATH", "alrosait/spacy_ru_core_news_lg_pii")
     logger.info(f"Загружаем HybridPIIDetector из {model_path} ...")
     from pii_detector import HybridPIIDetector
@@ -75,6 +79,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="PII Service", version="2.0.0", lifespan=lifespan)
+app.add_middleware(AdmissionMiddleware)
 
 
 # ── Endpoints ────────────────────────────────────────────────────────────────
@@ -90,7 +95,7 @@ def health():
 
 
 @app.post("/analyze", response_model=List[EntityResult])
-def analyze(req: AnalyzeRequest):
+async def analyze(req: AnalyzeRequest, request: Request):
     """Presidio-совместимый эндпоинт анализа.
 
     LiteLLM отправляет: {"text": "...", "language": "en", "entities": [...]}
@@ -99,7 +104,9 @@ def analyze(req: AnalyzeRequest):
     if _detector is None:
         raise HTTPException(503, detail="Детектор не готов")
 
-    results = _detector.analyze(req.text, language=req.language)
+    processing = request.app.state.processing
+    async with processing.slot(request):
+        results = await processing.analyze(request, _detector, req.text, req.language)
 
     # Фильтрация по конкретным типам если LiteLLM передал список
     if req.entities:
@@ -121,7 +128,7 @@ def analyze(req: AnalyzeRequest):
 
 
 @app.post("/anonymize", response_model=AnonymizeResponse)
-def anonymize(req: AnonymizeRequest):
+async def anonymize(req: AnonymizeRequest, request: Request):
     """Presidio-совместимый эндпоинт анонимизации.
 
     LiteLLM отправляет: {"text": "...", "analyzer_results": [...]}
@@ -133,7 +140,19 @@ def anonymize(req: AnonymizeRequest):
     if _detector is None:
         raise HTTPException(503, detail="Детектор не готов")
 
-    if req.analyzer_results:
+    processing = request.app.state.processing
+    async with processing.slot(request):
+        if req.analyzer_results is None:
+            results = await processing.analyze(request, _detector, req.text, req.language)
+        else:
+            results = req.analyzer_results
+        if not results:
+            return AnonymizeResponse(text=req.text, items=[])
+        return await run_in_threadpool(_apply_anonymization, req.text, results)
+
+
+def _apply_anonymization(text, results):
+    if isinstance(results[0], AnalyzerResultItem):
         # Реконструируем RecognizerResult из JSON чтобы не запускать анализ повторно
         from presidio_analyzer import RecognizerResult
         presidio_results = [
@@ -143,16 +162,13 @@ def anonymize(req: AnonymizeRequest):
                 end=r.end,
                 score=r.score,
             )
-            for r in req.analyzer_results
+            for r in results
         ]
     else:
-        presidio_results = _detector.analyze(req.text, language=req.language)
-
-    if not presidio_results:
-        return AnonymizeResponse(text=req.text, items=[])
+        presidio_results = results
 
     engine_result = _detector._anonymizer.anonymize(
-        text=req.text,
+        text=text,
         analyzer_results=presidio_results,
     )
 

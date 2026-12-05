@@ -49,3 +49,42 @@ def test_russian_language_alias_matches_english_key(client, endpoint):
     russian = client.post(endpoint, json={"text": text, "language": "ru"})
     assert russian.status_code == 200
     assert russian.json() == english.json()
+
+
+@pytest.mark.parametrize(("surface", "kind", "phrase"), [
+    ("Игорь Петров", "NAME", "слушай, этот Игорь Петров с соседнего отдела опять взял мой проект"),
+    ("+7 914 123-45-67", "PHONE_NUMBER", "Телефон: +7 914 123-45-67, запиши."),
+    ("mail@example.org", "EMAIL", "Ответьте на mail@example.org), затем проверьте почту."),
+    ("eyJ" + "A" * 90 + ".eyJbbb.ccc", "TOKEN", "Ключ: " + "eyJ" + "A" * 90 + ".eyJbbb.ccc, конец."),
+])
+def test_real_entities_across_windows(client, monkeypatch, surface, kind, phrase):
+    text = "Задача выполнена. " * 8 + phrase + " Ждём." * 28
+    expected = client.post("/analyze", json={"text": text})
+    assert expected.status_code == 200
+    start = text.index(surface)
+    spans = {(r["entity_type"], r["start"], r["end"]) for r in expected.json()}
+    assert (kind, start, start + len(surface)) in spans
+    limits = app.state.processing
+    monkeypatch.setattr(limits, "overlap", 64)
+    for split in (start, start + len(surface) // 2, start + len(surface) - 1):
+        monkeypatch.setattr(limits, "window", split)
+        response = client.post("/analyze", json={"text": text})
+        assert response.status_code == 200
+        actual = [(r["entity_type"], r["start"], r["end"]) for r in response.json()]
+        assert len(actual) == len(spans) and set(actual) == spans
+        masked = client.post("/anonymize", json={"text": text, "analyzer_results": response.json()})
+        assert masked.status_code == 200
+        assert text[start + len(surface):] in masked.json()["text"]
+
+
+@pytest.mark.parametrize(("length", "status"), [(126, 200), (127, 200), (128, 413)])
+def test_token_at_unbroken_fragment_limit(client, monkeypatch, length, status):
+    limits = app.state.processing
+    monkeypatch.setattr(limits, "window", 128)
+    monkeypatch.setattr(limits, "overlap", 32)
+    token = "eyJ" + "A" * (length - len("eyJ.eyJbbb.ccc")) + ".eyJbbb.ccc"
+    text = "До " + token + ", конец"
+    response = client.post("/anonymize", json={"text": text})
+    assert response.status_code == status
+    if status == 200:
+        assert response.json()["text"] == "До <TOKEN>, конец"

@@ -1,5 +1,6 @@
 """Run with the LiteLLM image from docker-compose.yml."""
 import asyncio
+import json
 import os
 import re
 import sys
@@ -11,6 +12,7 @@ import yaml
 
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 from litellm.proxy.guardrails.guardrail_hooks.presidio import OPTIONAL_PresidioPIIMasking
+from litellm.exceptions import GuardrailRaisedException
 from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 from litellm.types.guardrails import GuardrailEventHooks
 
@@ -36,15 +38,19 @@ async def anonymize(guard, text, analyze_results):
     return {"text": text}
 
 
+def configured_callbacks():
+    config = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
+    handler = InMemoryGuardrailHandler()
+    entry = handler.initialize_guardrail(config["guardrails"][0], config_file_path=str(CONFIG))
+    guard_id = entry["guardrail_id"]
+    return [handler.guardrail_id_to_custom_guardrail[guard_id],
+            *handler.guardrail_id_to_sibling_callbacks[guard_id]]
+
+
 class DialogLabels(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
-        config = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
-        handler = InMemoryGuardrailHandler()
-        entry = handler.initialize_guardrail(config["guardrails"][0], config_file_path=str(CONFIG))
-        guard_id = entry["guardrail_id"]
-        cls.callbacks = [handler.guardrail_id_to_custom_guardrail[guard_id],
-                         *handler.guardrail_id_to_sibling_callbacks[guard_id]]
+        cls.callbacks = configured_callbacks()
 
     def setUp(self):
         # Replace the two external PII service calls. LiteLLM loads the actual YAML,
@@ -107,7 +113,70 @@ class DialogLabels(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(previous.hashes, 0)
 
 
+class DialogTransport(unittest.IsolatedAsyncioTestCase):
+    async def test_service_owns_window_boundaries(self):
+        from aiohttp import web
+
+        guard = configured_callbacks()[0]
+        text = "a " * 249998 + "fixture@example.org, конец"
+        received = []
+
+        async def service(request):
+            payload = await request.json()
+            received.append(len(payload["text"]))
+            return web.json_response([])
+
+        server = web.Application(client_max_size=2_000_000)
+        server.router.add_post("/analyze", service)
+        runner = web.AppRunner(server)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = runner.addresses[0][1]
+        with patch.object(guard, "presidio_analyzer_api_base", f"http://127.0.0.1:{port}/"):
+            self.addAsyncCleanup(guard._close_http_session)
+            await guard.analyze_text(text, None, {})
+            self.assertEqual(received, [len(text)])
+            with patch.object(guard, "presidio_analyze_chunk_size_bytes", 100):
+                with self.assertRaises(GuardrailRaisedException):
+                    await guard.analyze_text(text, None, {})
+            self.assertEqual(received, [len(text)])
+
+
+async def check_live_service(url):
+    """Run the actual input/output hooks against an isolated PII service."""
+    callbacks = configured_callbacks()
+    sentence = "Отчёт принят. "
+    serialized = len(json.dumps(sentence, ensure_ascii=True)) - 2
+    count, spaces = divmod(499996, serialized)
+    prefix = sentence * count + " " * spaces
+    suffix = ", спасибо."
+    document = prefix + "fixture@example.org" + suffix
+    data = {"model": "echo"}
+    inputs = {"texts": [document]}
+    try:
+        for callback in callbacks:
+            callback.presidio_analyzer_api_base = callback.presidio_anonymizer_api_base = url
+            if callback.should_run_guardrail(data=data, event_type=GuardrailEventHooks.pre_call):
+                inputs = await callback.apply_guardrail(inputs, data, "request")
+        masked, = inputs["texts"]
+        assert masked.startswith(prefix) and masked.endswith(suffix)
+        assert re.fullmatch(r"<EMAIL_\d+>", masked[len(prefix):-len(suffix)])
+        for callback in callbacks:
+            if callback.should_run_guardrail(data=data, event_type=GuardrailEventHooks.post_call):
+                inputs = await callback.apply_guardrail(inputs, data, "response")
+        assert inputs["texts"] == [document]
+    finally:
+        for callback in callbacks:
+            await callback._close_http_session()
+    print("Real LiteLLM hooks + PII service: complete round-trip OK")
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--live"]:
+        asyncio.run(check_live_service(sys.argv[2]))
+        sys.exit(0)
     if len(sys.argv) > 1:
         CONFIG = Path(sys.argv.pop(1)).resolve()
     unittest.main()
