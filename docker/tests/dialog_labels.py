@@ -113,6 +113,250 @@ class DialogLabels(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(previous.hashes, 0)
 
 
+class DialogCacheContracts(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.guard = configured_callbacks()[0]
+        self.calls = []
+        self.mask_calls = []
+        self.fail_once = False
+
+        async def service(guard, text, **kwargs):
+            self.calls.append(text)
+            await asyncio.sleep(0)
+            if self.fail_once:
+                self.fail_once = False
+                raise RuntimeError("analyzer unavailable")
+            return await analyze(guard, text, **kwargs)
+
+        async def mask(guard, text, analyze_results):
+            self.mask_calls.append(text)
+            return await anonymize(guard, text, analyze_results)
+
+        self.enterContext(patch.object(OPTIONAL_PresidioPIIMasking, "analyze_text", service))
+        self.enterContext(patch.object(OPTIONAL_PresidioPIIMasking, "_post_presidio_anonymize", mask))
+
+    def request(self, owner="owner", chat="chat", principal="verified-key"):
+        return {"model": "echo", "metadata": {"user_api_key": principal},
+                "proxy_server_request": {"headers": {
+                    "x-openwebui-user-id": owner, "x-openwebui-chat-id": chat}}}
+
+    async def turn(self, texts, data=None):
+        data = self.request() if data is None else data
+        result = await self.guard.apply_guardrail({"texts": texts}, data, "request")
+        return result["texts"]
+
+    async def test_warm_history_and_clean_blocks_use_no_pii_http(self):
+        await self.turn([LEAD, "чисто"])
+        self.calls.clear()
+        self.mask_calls.clear()
+        result = await self.turn([LEAD, "чисто", ENGINEER, "ещё один вопрос"])
+        self.assertEqual(self.calls, [ENGINEER, "ещё один вопрос"])
+        self.assertEqual(self.mask_calls, [ENGINEER])
+        self.assertEqual(result, ["<NAME_1>", "чисто", "<NAME_2>", "ещё один вопрос"])
+        self.calls.clear()
+        self.mask_calls.clear()
+        self.assertEqual(await self.turn([ENGINEER, LEAD]), ["<NAME_1>", "<NAME_2>"])
+        self.assertEqual((self.calls, self.mask_calls), ([], []))
+
+    async def test_changes_in_middle_and_scope_cannot_reuse_clean(self):
+        prefix, suffix = "a " * 32, " b" * 32
+        a = prefix + "x" * len(LEAD) + suffix
+        b = prefix + LEAD + suffix
+        await self.turn([a])
+        for data in (self.request(), self.request(chat="second"), self.request(owner="second"),
+                     self.request(principal="other-key")):
+            self.assertIn("<NAME_1>", (await self.turn([b], data))[0])
+        self.assertEqual(self.calls, [a, b, b, b, b])
+        self.calls.clear()
+        self.assertEqual(await self.turn([a, b]), [a, prefix + "<NAME_1>" + suffix])
+        self.assertEqual(self.calls, [])
+
+    async def test_simultaneous_miss_and_failed_retry(self):
+        self.fail_once = True
+        with self.assertRaises(RuntimeError):
+            await self.turn([LEAD])
+        first, second = await asyncio.gather(self.turn([LEAD]), self.turn([LEAD]))
+        self.assertEqual(first, second)
+        self.assertEqual(self.calls, [LEAD, LEAD])
+
+    async def test_hot_document_does_not_rebuild_a_megabyte_of_masked_text(self):
+        class Document(str):
+            copied = 0
+
+            def __getitem__(self, selection):
+                result = super().__getitem__(selection)
+                if isinstance(selection, slice):
+                    self.copied += len(result)
+                return result
+
+        text = Document("x" * 500000 + LEAD + "y" * (500000 - len(LEAD)))
+        first, = await self.turn([text])
+        self.assertIn("<NAME_1>", first)
+        self.calls.clear()
+        text.copied = 0
+        for i in range(20):
+            replay = await self.turn([text, f"ход {i}"])
+            self.assertEqual(replay[0], first)
+        self.assertEqual(self.calls, [f"ход {i}" for i in range(20)])
+        self.assertLess(text.copied, 20 * 256)
+
+    async def test_a_warm_request_logs_one_summary_with_actual_entity_counts(self):
+        await self.turn([LEAD, "чисто"])
+        with patch.object(self.guard, "add_standard_logging_guardrail_information_to_request_data",
+                          wraps=self.guard.add_standard_logging_guardrail_information_to_request_data) as trace:
+            await self.turn([LEAD, "чисто"] * 50)
+        self.assertEqual(trace.call_count, 1)
+        event = trace.call_args.kwargs
+        self.assertEqual(event["guardrail_json_response"]["cached_blocks"], 100)
+        self.assertEqual(event["masked_entity_count"], {"NAME": 50})
+
+    async def test_missing_scope_runs_normally_and_mask_to_block_is_enforced(self):
+        for _ in range(2):
+            await self.turn([LEAD], self.request(owner=""))
+        self.assertEqual(self.calls, [LEAD, LEAD])
+        await self.turn([LEAD])
+        from litellm.types.guardrails import PiiAction
+        from litellm.exceptions import BlockedPiiEntityError
+        with patch.dict(self.guard.pii_entities_config, {"NAME": PiiAction.BLOCK}):
+            with self.assertRaises(BlockedPiiEntityError):
+                await self.turn([LEAD])
+
+    async def test_verified_reply_is_bound_to_parent_role_and_exact_content(self):
+        from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+        from litellm import ModelResponse
+        handler = OpenAIChatCompletionsHandler()
+        async def send(pairs):
+            data = self.request()
+            data["messages"] = [dict(role=r, content=t) for r, t in pairs]
+            await handler.process_input_messages(data, self.guard)
+            return data
+        first = await send([("user", LEAD)])
+        reply = ModelResponse(choices=[{"index":0, "finish_reason":"stop",
+                                        "message":{"role":"assistant", "content":"Ответ: <NAME_1>."}}])
+        outgoing = configured_callbacks()[-1]
+        result = await handler.process_output_response(reply, outgoing, request_data=first)
+        visible = result.choices[0].message.content
+        self.assertEqual(visible, f"Ответ: {LEAD}.")
+        self.calls.clear()
+        replay = await send([("user", LEAD), ("assistant", visible), ("user", "дальше")])
+        self.assertEqual(self.calls, ["дальше"])
+        self.assertEqual(replay["messages"][1]["content"], "Ответ: <NAME_1>.")
+        for pairs in ([("user", LEAD), ("assistant", visible + "!")],
+                      [("user", LEAD), ("user", visible)]):
+            self.calls.clear()
+            await send(pairs)
+            self.assertIn(pairs[-1][1], self.calls)
+        # A separately analyzed user message can now be reused as a detector
+        # result. A fresh chat verifies branch isolation without that cache hit.
+        original_chat = self.request
+        with patch.object(self, "request", lambda: original_chat(chat="new-chat")):
+            await send([("user", ENGINEER), ("assistant", visible)])
+        self.assertIn(visible, self.calls)
+
+    async def test_incomplete_stream_never_confirms_an_assistant_message(self):
+        from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+        from litellm.types.utils import ModelResponseStream
+        handler = OpenAIChatCompletionsHandler()
+        data = self.request()
+        data["messages"] = [{"role":"user", "content":"Готов?"}]
+        await handler.process_input_messages(data, self.guard)
+
+        async def unfinished():
+            yield ModelResponseStream(choices=[{"index":0, "finish_reason":None,
+                                                "delta":{"role":"assistant", "content":LEAD}}])
+
+        async for _ in self.guard.async_post_call_streaming_iterator_hook(None, unfinished(), data):
+            pass
+        next_turn = self.request()
+        next_turn["messages"] = [{"role":"user", "content":"Готов?"}, {"role":"assistant", "content":LEAD}]
+        await handler.process_input_messages(next_turn, self.guard)
+        self.assertIn(LEAD, self.calls)
+        self.assertEqual(next_turn["messages"][-1]["content"], "<NAME_1>")
+
+    async def test_next_turn_can_start_as_soon_as_sse_stop_is_visible(self):
+        from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+        from litellm.types.utils import ModelResponseStream
+        handler = OpenAIChatCompletionsHandler()
+        data = self.request()
+        data["messages"] = [{"role":"user", "content":"Готов?"}]
+        await handler.process_input_messages(data, self.guard)
+
+        async def complete():
+            yield ModelResponseStream(choices=[{"index":0, "finish_reason":"stop",
+                                                "delta":{"role":"assistant", "content":"Готов."}}])
+
+        stream = self.guard.async_post_call_streaming_iterator_hook(None, complete(), data)
+        try:
+            event = await anext(stream)
+            self.assertEqual(event.choices[0].finish_reason, "stop")
+            next_turn = self.request()
+            next_turn["messages"] = [{"role":"user", "content":"Готов?"}, {"role":"assistant", "content":"Готов."},
+                                     {"role":"user", "content":"Продолжай."}]
+            self.calls.clear()
+            await handler.process_input_messages(next_turn, self.guard)
+            self.assertEqual(self.calls, ["Продолжай."])
+        finally:
+            await stream.aclose()
+
+    async def test_exact_operator_template_only_skips_system_ner(self):
+        from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+        handler = OpenAIChatCompletionsHandler()
+        template = "Отвечай кратко."
+        with patch.dict(os.environ, {"PII_TRUSTED_SYSTEM_PROMPT": template}):
+            data = self.request()
+            data["messages"] = [{"role":"system","content":template}]
+            await handler.process_input_messages(data, self.guard)
+            self.assertEqual(self.calls, [])
+            data = self.request()
+            data["messages"] = [{"role":"user","content":template}]
+            await handler.process_input_messages(data, self.guard)
+            self.assertEqual(self.calls, [template])
+            self.calls.clear()
+            data = self.request()
+            data["messages"] = [{"role":"system", "content":template + " Документ: " + LEAD}]
+            await handler.process_input_messages(data, self.guard)
+            self.assertEqual(self.calls, [template + " Документ: " + LEAD])
+            self.assertIn("<NAME_1>", data["messages"][0]["content"])
+
+    async def test_same_display_with_two_provider_originals_requires_analysis(self):
+        from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+        from litellm import ModelResponse
+        handler = OpenAIChatCompletionsHandler()
+        shown = f"Ответ: {LEAD}."
+        for raw in ("Ответ: <NAME_1>.", shown, shown):
+            data = self.request()
+            data["messages"] = [{"role":"user", "content":LEAD}]
+            await handler.process_input_messages(data, self.guard)
+            reply = ModelResponse(choices=[{"index":0, "finish_reason":"stop",
+                                            "message":{"role":"assistant","content":raw}}])
+            out = await handler.process_output_response(reply, self.guard, request_data=data)
+            self.assertEqual(out.choices[0].message.content, shown)
+        self.calls.clear()
+        data = self.request()
+        data["messages"] = [{"role":"user", "content":LEAD}, {"role":"assistant", "content":shown}]
+        await handler.process_input_messages(data, self.guard)
+        self.assertEqual(self.calls, [shown])
+        self.assertEqual(data["messages"][-1]["content"], "Ответ: <NAME_1>.")
+
+    async def test_model_origin_does_not_authorize_an_identical_user_message(self):
+        from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+        from litellm import ModelResponse
+        handler = OpenAIChatCompletionsHandler()
+        data = self.request()
+        data["messages"] = [{"role":"user", "content":"Кто ответил?"}]
+        await handler.process_input_messages(data, self.guard)
+        reply = ModelResponse(choices=[{"index":0, "finish_reason":"stop",
+                                        "message":{"role":"assistant", "content":LEAD}}])
+        await handler.process_output_response(reply, self.guard, request_data=data)
+        next_turn = self.request()
+        next_turn["messages"] = [{"role":"user","content":"Кто ответил?"}, {"role":"assistant","content":LEAD},
+                                 {"role":"user","content":LEAD}]
+        self.calls.clear()
+        await handler.process_input_messages(next_turn, self.guard)
+        self.assertEqual(self.calls, [LEAD])
+        self.assertEqual([m["content"] for m in next_turn["messages"]], ["Кто ответил?", LEAD, "<NAME_1>"])
+
+
 class DialogTransport(unittest.IsolatedAsyncioTestCase):
     async def test_service_owns_window_boundaries(self):
         from aiohttp import web

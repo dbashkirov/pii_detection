@@ -20,6 +20,12 @@ jobs:
           docker compose run --rm --no-deps -T
           -v "$PWD/tests/dialog_labels.py:/tmp/dialog_labels.py:ro"
           --entrypoint python litellm /tmp/dialog_labels.py /app/litellm_config.yaml
+      - name: Replay sync and streaming chats through the authenticated proxy
+        working-directory: docker
+        run: >-
+          docker compose run --rm --no-deps -T
+          -v "$PWD/tests/dialog_cache_gateway.py:/tmp/dialog_cache_gateway.py:ro"
+          --entrypoint python litellm /tmp/dialog_cache_gateway.py /app/litellm_config.yaml
 
   test:
     runs-on: ubuntu-latest

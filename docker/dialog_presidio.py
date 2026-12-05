@@ -1,10 +1,140 @@
-"""Use one numbered Presidio label per exact value and entity type in a request."""
+"""Reuse completed PII checks while binding numbered labels to the current request."""
+import hashlib
+import io
+import json
+import re
+import sys
+import time
+from contextvars import ContextVar
+
+from dialog_cache import process_cache
 from litellm.exceptions import GuardrailRaisedException
 from litellm.proxy.guardrails.guardrail_hooks.presidio import (
     OPTIONAL_PresidioPIIMasking,
     _analyze_items,
     _resolve_overlapping_spans,
 )
+
+
+_recording = ContextVar("presidio_recording", default=None)
+_label = re.compile(r"<([A-Z][A-Z_0-9]*)_[0-9]+>")
+
+
+def _plain_roles(inputs, data):
+    messages = data.get("messages")
+    scoped = inputs.get("structured_messages")
+    texts = inputs.get("texts", [])
+    if (not messages or not scoped or len(messages) != len(scoped) or len(messages) != len(texts)
+            or data.get("tools") or data.get("functions") or data.get("metadata", {}).get("pii_tokens")):
+        return None
+    roles = []
+    for msg, selected, text in zip(messages, scoped, texts):
+        if (selected is not msg or set(msg) != {"role", "content"}
+                or msg["role"] not in ("system", "assistant", "user")
+                or msg["content"] != text):
+            return None
+        roles.append(msg["role"])
+    return roles
+
+
+def _complete_reply(data, raw):
+    choices = getattr(data.get("response"), "choices", ())
+    return (not data.get("stream") and len(choices) == 1
+            and choices[0].finish_reason in ("stop", "length")
+            and getattr(choices[0].message, "content", None) == raw)
+
+
+class _StreamText:
+    """Keep only a small, single-choice text reply with an observed terminal chunk."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.buffer = io.StringIO()
+        self.finished = False
+
+    def observe(self, chunk):
+        if self.buffer is None:
+            return
+        if not hasattr(chunk, "choices"):
+            self.buffer = None
+            return
+        choices = getattr(chunk, "choices", ())
+        if not choices:  # final usage chunk
+            return
+        choice = choices[0]
+        delta = getattr(choice, "delta", None)
+        text = getattr(delta, "content", None) or ""
+        if (len(choices) != 1 or choice.index != 0 or delta is None
+                or not isinstance(text, str) or getattr(delta, "tool_calls", None)
+                or self.buffer.tell() + len(text) > self.limit):
+            self.buffer = None
+            return
+        if self.finished:
+            # LiteLLM may emit usage as a final empty choice after the stop chunk.
+            if text or choice.finish_reason is not None:
+                self.buffer = None
+            return
+        self.buffer.write(text)
+        self.finished = choice.finish_reason in ("stop", "length")
+
+
+def _remember_reply(cache, receipt, raw, shown, tokens):
+    # Verify the exact text that the upstream unmasker delivered. Its fallback
+    # for a truncated label, for example, cannot prove this simple alignment.
+    if sys.getsizeof(shown) > cache.limit:
+        return
+    spans = []
+    bindings = {}
+    last = offset = 0
+    for match in _label.finditer(raw):
+        original = tokens.get(match[0])
+        if original is None:
+            continue
+        literal = raw[last:match.start()]
+        if not shown.startswith(literal, offset):
+            return
+        offset += len(literal)
+        if not shown.startswith(original, offset):
+            return
+        spans.append((match[1], offset, offset + len(original)))
+        _add_binding(bindings, match[0], *spans[-1])
+        offset += len(original)
+        last = match.end()
+    if len(shown) - offset == len(raw) - last and shown.startswith(raw[last:], offset):
+        namespace, parent = receipt
+        key = cache.key(namespace, shown, parent)
+        old = cache.get(key, shown)
+        plan = tuple(spans)
+        if old is not None and (old.ambiguous or old.spans != plan):
+            old.ambiguous = True
+            return
+        return cache.put(key, shown, plan, raw if spans else None, tuple(bindings.values()))
+
+
+def _add_binding(bindings, label, kind, start, stop):
+    if label in bindings:
+        kind, start, stop, _, count = bindings[label]
+    else:
+        count = 0
+    bindings[label] = (kind, start, stop, label, count + 1)
+
+
+def _namespace(guard, data):
+    headers = (data.get("proxy_server_request") or {}).get("headers") or {}
+    principal = (data.get("metadata") or {}).get("user_api_key")
+    owner = headers.get("x-openwebui-user-id")
+    chat = headers.get("x-openwebui-chat-id")
+    if not all(isinstance(s, str) and 0 < len(s) <= 256 for s in (principal, owner, chat)):
+        return None
+    if (not guard.output_parse_pii or guard.mock_redacted_text is not None
+            or guard.ad_hoc_recognizers or guard.get_guardrail_dynamic_request_body_params(data)):
+        return None
+    profile = (principal, owner, chat, data.get("model"), guard.guardrail_name,
+               guard.presidio_analyzer_api_base, guard.presidio_anonymizer_api_base,
+               guard.presidio_language, guard.presidio_analyze_chunk_size_bytes,
+               guard.pii_entities_config, guard.presidio_score_thresholds,
+               guard.presidio_entities_deny_list)
+    return hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).digest()
 
 
 class _NumberedTokens(dict):
@@ -33,6 +163,36 @@ class _NumberedTokens(dict):
 
 
 class DialogPresidio(OPTIONAL_PresidioPIIMasking):
+    async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+        tokens = (request_data.get("metadata") or {}).get("pii_tokens")
+        receipt = getattr(tokens, "reply_parent", None)
+        cache = process_cache() if receipt else None
+        if cache is None:
+            async for chunk in super().async_post_call_streaming_iterator_hook(user_api_key_dict, response, request_data):
+                yield chunk
+            return
+
+        limit = min(65536, cache.limit // 8)
+        raw, shown = _StreamText(limit), _StreamText(limit)
+
+        async def observed():
+            async for chunk in response:
+                raw.observe(chunk)
+                yield chunk
+
+        published = None
+        terminal_seen = False
+        async for chunk in super().async_post_call_streaming_iterator_hook(user_api_key_dict, observed(), request_data):
+            shown.observe(chunk)
+            if raw.buffer is None or shown.buffer is None:
+                if published is not None:
+                    published.ambiguous = True
+            elif raw.finished and shown.finished and not terminal_seen:
+                # The client can submit a continuation immediately after this yield.
+                published = _remember_reply(cache, receipt, raw.buffer.getvalue(), shown.buffer.getvalue(), tokens)
+                terminal_seen = True
+            yield chunk
+
     async def _analyze_text_chunked(self, text, presidio_config, request_data):
         # Splitting here could bypass the service limit and hide a token boundary.
         raise GuardrailRaisedException(
@@ -44,13 +204,108 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
     async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
         # On the generic response path LiteLLM would scan the reply again
         # when there are no input labels to restore.
-        if input_type == "response" and not (request_data.get("metadata") or {}).get("pii_tokens"):
-            return inputs
+        if input_type == "response":
+            tokens = (request_data.get("metadata") or {}).get("pii_tokens")
+            receipt = getattr(tokens, "reply_parent", None)
+            texts = inputs.get("texts", [])
+            raw = texts[0] if receipt and len(texts) == 1 else None
+            response = (await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+                        if tokens else inputs)
+            if raw is not None and _complete_reply(request_data, raw):
+                cache = process_cache()
+                if cache is not None:
+                    _remember_reply(cache, receipt, raw, response["texts"][0], tokens)
+            return response
+        if input_type == "request":
+            namespace = _namespace(self, request_data)
+            if namespace is not None:
+                cache = process_cache()
+                if cache is not None:
+                    return await self._prepare_inputs(cache, namespace, inputs, request_data)
         return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+
+    async def _prepare_inputs(self, cache, namespace, inputs, data):
+        started = time.time()
+        hits = 0
+        counts = {}
+        roles = _plain_roles(inputs, data)
+        mask_only = all(action == "MASK" for action in self.pii_entities_config.values())
+        parent = cache.root if roles and mask_only else None
+        texts = []
+        for i, text in enumerate(inputs.get("texts", [])):
+            role = roles[i] if roles else None
+            if role == "system" and text == cache.system_template:
+                # Revision zero is reserved for the operator's exact static template.
+                value, revision = text, 0
+            else:
+                reply = None
+                if parent is not None and role == "assistant":
+                    reply = cache.get(cache.key(namespace, text, parent), text)
+                if reply is not None and not reply.ambiguous:
+                    entry = reply
+                    value = self._replay(entry, text, data, counts)
+                    hits += 1
+                else:
+                    key = cache.key(namespace, text)
+                    entry = cache.get(key, text)
+                    if entry is None:
+                        value, entry, reused = await self._fill(cache, key, text, data, counts)
+                        hits += reused
+                    else:
+                        value = self._replay(entry, text, data, counts)
+                        hits += 1
+                revision = entry.revision if entry else None
+            texts.append(value)
+            if parent is not None:
+                if revision is None:
+                    parent = None
+                else:
+                    parent = hashlib.blake2s(parent + role.encode() + revision.to_bytes(8, "big"),
+                                             digest_size=16).digest()
+        if parent is not None:
+            tokens = self._tokens(data)
+            tokens.reply_parent = (namespace, parent)
+        if hits:
+            end = time.time()
+            self.add_standard_logging_guardrail_information_to_request_data(
+                guardrail_provider=self.guardrail_provider,
+                guardrail_json_response={"cached_blocks": hits}, request_data=data,
+                guardrail_status="success", start_time=started, end_time=end,
+                duration=end - started, masked_entity_count=counts,
+            )
+        inputs["texts"] = texts
+        return inputs
+
+    async def _fill(self, cache, key, text, data, counts):
+        async with cache.filling(key):
+            entry = cache.get(key, text)
+            if entry is not None:
+                return self._replay(entry, text, data, counts), entry, True
+
+            spans = []
+            bindings = {}
+            marker = _recording.set((spans, bindings))
+            try:
+                value = await self.check_pii(text, self.output_parse_pii, None, data)
+            finally:
+                _recording.reset(marker)
+            entry = None
+            if spans or value == text:
+                entry = cache.put(key, text, tuple(spans), value if spans else None, tuple(bindings.values()))
+            return value, entry, False
 
     def _finalize_presidio_anonymize_numbered_tokens(
         self, text, analyze_results, request_data, masked_entity_count
     ):
+        spans = [(s.entity_type, s.start, s.end)
+                 for s in _resolve_overlapping_spans(_analyze_items(analyze_results))]
+        capture = _recording.get()
+        if capture is not None:
+            capture[0].extend(spans)
+        return self._render(text, spans, request_data, masked_entity_count, capture[1] if capture else None)
+
+    @staticmethod
+    def _tokens(request_data):
         data = request_data if request_data is not None else {}
         if data.get("metadata") is None:
             data["metadata"] = {}
@@ -58,13 +313,33 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
         if not isinstance(tokens, _NumberedTokens):
             tokens = _NumberedTokens(tokens or {})
             data["metadata"]["pii_tokens"] = tokens
+        return tokens
+
+    def _replay(self, entry, text, data, counts):
+        if entry.rendered is not None:
+            tokens = self._tokens(data)
+            for kind, start, stop, expected, _ in entry.bindings:
+                if tokens.label_for(kind, text[start:stop]) != expected:
+                    break
+            else:
+                for kind, _, _, _, count in entry.bindings:
+                    counts[kind] = counts.get(kind, 0) + count
+                return entry.rendered
+        return self._render(text, entry.spans, data, counts)
+
+    def _render(self, text, spans, request_data, masked_entity_count, bindings=None):
+        if not spans:
+            return text
+        tokens = self._tokens(request_data)
         parts = []
         end = 0
-        for span in _resolve_overlapping_spans(_analyze_items(analyze_results)):
-            kind = span.entity_type
-            value = text[span.start:span.end]
-            parts.extend((text[end:span.start], tokens.label_for(kind, value)))
-            end = span.end
+        for kind, start, stop in spans:
+            value = text[start:stop]
+            label = tokens.label_for(kind, value)
+            if bindings is not None:
+                _add_binding(bindings, label, kind, start, stop)
+            parts.extend((text[end:start], label))
+            end = stop
             masked_entity_count[kind] = masked_entity_count.get(kind, 0) + 1
         parts.append(text[end:])
         return "".join(parts)

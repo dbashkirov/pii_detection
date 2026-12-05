@@ -89,8 +89,12 @@ services:
     volumes:
       - ./litellm_config.yaml:/app/litellm_config.yaml:ro
       - ./dialog_presidio.py:/app/dialog_presidio.py:ro
+      - ./dialog_cache.py:/app/dialog_cache.py:ro
     environment:
       - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY}
+      - PII_DIALOG_CACHE_BYTES=${PII_DIALOG_CACHE_BYTES:-33554432}
+      - PII_DIALOG_CACHE_TTL_SECONDS=${PII_DIALOG_CACHE_TTL_SECONDS:-900}
+      - PII_TRUSTED_SYSTEM_PROMPT=${PII_TRUSTED_SYSTEM_PROMPT:-}
       - UI_USERNAME=${UI_USERNAME:-admin}
       - UI_PASSWORD=${UI_PASSWORD:-${LITELLM_MASTER_KEY}}
       - DATABASE_URL=postgresql://litellm:${POSTGRES_PASSWORD}@postgres:5432/litellm
@@ -119,6 +123,7 @@ services:
     environment:
       - OPENAI_API_BASE_URL=http://litellm:4000/v1
       - OPENAI_API_KEY=${LITELLM_MASTER_KEY}
+      - ENABLE_FORWARD_USER_INFO_HEADERS=true
       - ENABLE_OLLAMA_API=false
       - WEBUI_AUTH=false
       - TASK_MODEL_EXTERNAL=gemma3:1b
