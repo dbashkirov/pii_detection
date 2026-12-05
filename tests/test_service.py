@@ -38,3 +38,14 @@ def test_text_without_pii_passes_through(client):
     response = client.post("/anonymize", json={"text": text})
     assert response.status_code == 200
     assert response.json() == {"text": text, "items": []}
+
+
+@pytest.mark.parametrize("endpoint", ["/analyze", "/anonymize"])
+def test_russian_language_alias_matches_english_key(client, endpoint):
+    # Omit analyzer_results so both endpoints actually run recognition.
+    text = "Звонил Петров Иван Сергеевич"
+    english = client.post(endpoint, json={"text": text, "language": "en"})
+    assert english.status_code == 200
+    russian = client.post(endpoint, json={"text": text, "language": "ru"})
+    assert russian.status_code == 200
+    assert russian.json() == english.json()

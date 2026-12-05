@@ -164,6 +164,9 @@ class HybridPIIDetector:
         return filtered
 
     def analyze(self, text: str, language: str = "en") -> List[RecognizerResult]:
+        # Presidio registers the Russian model and its recognizers under the legacy key "en".
+        if language == "ru":
+            language = "en"
         raw = self._analyzer.analyze(
             text=text,
             entities=ALL_ENTITIES,
