@@ -40,6 +40,16 @@ def test_text_without_pii_passes_through(client):
     assert response.json() == {"text": text, "items": []}
 
 
+def test_analyzer_reports_each_contact_occurrence_at_its_own_offset(client):
+    text = "a.b@example.ru, +7 914 123-45-67; a.b@example.ru, +7 914 123-45-67; xa.b@example.ru"
+    response = client.post("/analyze", json={"text": text, "entities": ["EMAIL", "PHONE_NUMBER"]})
+    assert response.status_code == 200
+    assert sorted((e["start"], e["end"], e["entity_type"]) for e in response.json()) == [
+        (0, 14, "EMAIL"), (16, 32, "PHONE_NUMBER"), (34, 48, "EMAIL"),
+        (50, 66, "PHONE_NUMBER"), (68, 83, "EMAIL"),
+    ]
+
+
 @pytest.mark.parametrize("endpoint", ["/analyze", "/anonymize"])
 def test_russian_language_alias_matches_english_key(client, endpoint):
     # Omit analyzer_results so both endpoints actually run recognition.

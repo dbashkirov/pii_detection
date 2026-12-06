@@ -35,6 +35,8 @@ class Entry:
     bindings: tuple
     ambiguous: bool = False
     bank_mask: int | None = None
+    has_markers: bool | None = None
+    receipt: bool = False
 
 
 class DialogCache:

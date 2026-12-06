@@ -1,7 +1,8 @@
 model_list:
-  - model_name: "gemma3:4b"
+  - model_name: "gemma4:e4b"
     litellm_params:
-      model: "ollama_chat/gemma3:4b"
+      model: "ollama_chat/gemma4:e4b-it-q4_K_M"
+      reasoning_effort: "none"
       api_base: http://ollama:11434
 
   - model_name: "gemma3:1b"

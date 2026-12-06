@@ -1,0 +1,38 @@
+name: pii-webui-regression
+services:
+  webui:
+    build:
+      context: ..
+      dockerfile: webui.Dockerfile
+    entrypoint: [python, /tmp/webui_tasks.py]
+    volumes:
+      - ./webui_tasks.py:/tmp/webui_tasks.py:ro
+    environment:
+      DATA_DIR: /tmp
+      OFFLINE_MODE: "true"
+      HF_HUB_OFFLINE: "1"
+      WEBUI_SECRET_KEY: isolated-test-fixture
+      PII_TASK_KEY: sk-local-fixture
+      PII_TASK_GATEWAY: http://gateway:4000/v1
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/openapi.json', timeout=2).close()"]
+      interval: 3s
+      timeout: 4s
+      retries: 60
+  gateway:
+    build:
+      context: ..
+      dockerfile: guardrail.Dockerfile
+    depends_on:
+      webui:
+        condition: service_healthy
+    environment:
+      PII_TEST_WEBUI: http://webui:8080
+    entrypoint: [python, /tmp/dialog_cache_gateway.py, /app/litellm_config.yaml]
+    volumes:
+      - ./dialog_cache_gateway.py:/tmp/dialog_cache_gateway.py:ro
+      - ../litellm_config.yaml:/app/litellm_config.yaml:ro
+      - ../dialog_cache.py:/app/dialog_cache.py:ro
+      - ../dialog_names.py:/app/dialog_names.py:ro
+      - ../dialog_presidio.py:/app/dialog_presidio.py:ro
+      - ../dialog_tasks.py:/app/dialog_tasks.py:ro

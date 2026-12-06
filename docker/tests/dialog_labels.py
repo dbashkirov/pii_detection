@@ -67,6 +67,10 @@ class DialogLabels(unittest.IsolatedAsyncioTestCase):
                 inputs = await callback.apply_guardrail(inputs, data, direction)
         return inputs["texts"]
 
+    async def test_literal_task_protocol_name_is_ordinary_chat(self):
+        text = "pii-webui-task/v1\nЧто значит эта строка?"
+        self.assertEqual(await self.apply([text], {"model":"echo"}, "request"), [text])
+
     async def test_roles_and_repeated_mentions_round_trip(self):
         data = {"model": "echo"}
         originals = [f"Руководитель проекта — {LEAD}.", "Понял.",
@@ -89,6 +93,37 @@ class DialogLabels(unittest.IsolatedAsyncioTestCase):
             greeting = "Уважаемый " + " ".join(masked.split()[1:]) + "!"
             self.assertEqual(await self.apply([greeting], data, "response"), ["Уважаемый Иван Сергеевич!"])
 
+    async def test_confirmed_names_are_masked_beside_unmarked_common_nouns(self):
+        examples = (
+            ("Роман Белов", "Роман", "Роман вышел в мае. Я прочитал этот роман."),
+            ("Вера Белова", "Вера", "Вера в успех помогла команде."),
+            ("Надежда Белова", "Надежда", "Надежда на оттепель ещё есть."),
+            ("Любовь Белова", "Любовь", "Любовь к музыке их объединила."),
+            ("Иван Мороз", "Мороз", "Мороз усилился. К утру обещали мороз."),
+        )
+        for full, short, prose in examples:
+            with self.subTest(full=full):
+                source = f"{full}\n{short} на связи.\n{prose}"
+
+                async def detect(guard, text, **kwargs):
+                    self.assertEqual(text, source)
+                    return [dict(entity_type="NAME", start=0, end=len(full), score=1),
+                            dict(entity_type="NAME", start=len(full) + 1,
+                                 end=len(full) + 1 + len(short), score=1)]
+
+                data = {"model": "echo", "metadata": {"user_api_key": "test-key"}, "proxy_server_request": {
+                    "headers": {"x-openwebui-user-id": "owner", "x-openwebui-chat-id": "homonyms"}}}
+                with patch.dict(os.environ, {"PII_NAME_PSEUDONYMS": "1"}), \
+                        patch.object(OPTIONAL_PresidioPIIMasking, "analyze_text", detect):
+                    masked, = await self.apply([source], data, "request")
+                    person, standalone, common = masked.split("\n")
+                    for part in full.split():
+                        self.assertNotRegex(person, rf"\b{re.escape(part)}\b")
+                    self.assertNotIn(short, standalone)
+                    self.assertTrue(standalone.endswith(" на связи."))
+                    self.assertEqual(common, prose)
+                    self.assertEqual(await self.apply([masked], data, "response"), [source])
+
     async def test_literal_alias_in_a_later_block_survives_round_trip_on_a_cache_hit(self):
         data = {"model": "echo", "metadata": {"user_api_key": "test-key"}, "proxy_server_request": {
             "headers": {"x-openwebui-user-id": "owner", "x-openwebui-chat-id": "literal"}}}
@@ -101,6 +136,114 @@ class DialogLabels(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.apply([literal + "; " + actual], fresh, "response"),
                              ["Шаблон: " + candidate + "; " + ENGINEER])
 
+    async def test_evidence_only_changes_later_occurrences_after_lru_and_ttl(self):
+        import copy
+        import dialog_cache
+        data = {"model": "echo", "metadata": {"user_api_key": "test-key"}, "proxy_server_request": {
+            "headers": {"x-openwebui-user-id": "owner", "x-openwebui-chat-id": "eviction"}}}
+        short = "Передай Петрову. Иван-град. В подписи Иван."
+        with patch.dict(os.environ, {"PII_NAME_PSEUDONYMS": "1"}):
+            self.assertEqual(await self.apply([short], copy.deepcopy(data), "request"), [short])
+            previous = None
+            for mode in ("warm", "LRU", "TTL"):
+                cache = dialog_cache.process_cache()
+                if mode == "LRU":
+                    old = set(cache.entries)
+                    with patch.object(cache, "limit", cache.used):
+                        for k in range(len(old) + 2):
+                            filler = "x" * (cache.limit // 2) + str(k)
+                            cache.put(cache.key(b"pressure", filler), ())
+                    self.assertTrue(old.isdisjoint(cache.entries))
+                if mode == "TTL":
+                    for entry in cache.entries.values():
+                        entry.expires = cache.loop.time() - 1
+                    cache.expire()
+                request = copy.deepcopy(data)
+                result = await self.apply([short, ENGINEER, short], request, "request")
+                self.assertEqual(result[0], short)
+                self.assertNotIn("Петрову", result[2])
+                self.assertIn("Иван-град.", result[2])
+                self.assertEqual(await self.apply(result[2:], request, "response"), [short])
+                if previous:
+                    self.assertEqual(result, previous)
+                previous = result
+            self.assertEqual(await self.apply([short], copy.deepcopy(data), "request"), [short])
+
+    async def test_new_given_name_next_to_a_confirmed_surname(self):
+        for scoped in (True, False):
+            data = {"model": "echo"}
+            if scoped:
+                data.update(metadata={"user_api_key": "test-key"}, proxy_server_request={"headers": {
+                    "x-openwebui-user-id": "owner", "x-openwebui-chat-id": "family"}})
+            with patch.dict(os.environ, {"PII_NAME_PSEUDONYMS": "1"}):
+                result = await self.apply([ENGINEER, "С нами Инга Петрова.", "Напомни Инге."], data, "request")
+                self.assertNotIn("Инга", result[1])
+                self.assertNotIn("Петрова", result[1])
+                self.assertNotIn("Инге", result[2])
+                self.assertEqual(await self.apply(result, data, "response"),
+                                 [ENGINEER, "С нами Инга Петрова.", "Напомни Инге."])
+
+    async def test_stream_delivers_text_before_provider_finishes(self):
+        from litellm.types.utils import ModelResponseStream
+        data = {"model": "echo"}
+        with patch.dict(os.environ, {"PII_NAME_PSEUDONYMS": "1"}):
+            alias, = await self.apply([ENGINEER], data, "request")
+        raw = "^" + alias.split()[0] + r"\_" + alias.split()[1] + "!"
+        gate = asyncio.Event()
+        async def provider():
+            def event(text, stop=None):
+                return ModelResponseStream(choices=[dict(index=0, finish_reason=stop, delta={"content":text})])
+            yield event("Начинаем. ")
+            await gate.wait()
+            for char in raw:
+                yield event(char)
+            yield event("", "stop")
+        out = self.callbacks[-1].async_post_call_streaming_iterator_hook(None, provider(), data)
+        first = await asyncio.wait_for(anext(out), 1)
+        self.assertEqual(first.choices[0].delta.content, "Начинаем. ")
+        gate.set()
+        chunks = [c async for c in out]
+        self.assertEqual("".join(c.choices[0].delta.content or "" for c in chunks), "^Петров" + r"\_" + "Иван!")
+        self.assertEqual(chunks[-1].choices[0].finish_reason, "stop")
+
+    async def test_stream_choices_usage_and_long_identifiers(self):
+        from litellm.types.utils import ModelResponseStream
+        callback = self.callbacks[-1]
+        data = {"model": "echo"}
+        with patch.dict(os.environ, {"PII_NAME_PSEUDONYMS": "1"}):
+            natural, email = await self.apply([ENGINEER, "User@example.ru"], data, "request")
+        a, b, _ = natural.split()
+        raw = ["пример-" + "x" * 1200 + "_" + a + " " + a + r"\_" + b, email + " " + b]
+        expected = await self.apply(raw, data, "response")
+        for size in (1, 2, 7, 101):
+            async def provider():
+                for offset in range(0, max(map(len, raw)), size):
+                    items = [dict(index=i, delta={"content":line[offset:offset+size]}, finish_reason=None)
+                             for i, line in enumerate(raw) if offset < len(line)]
+                    yield ModelResponseStream(choices=items)
+                yield ModelResponseStream(choices=[dict(index=i, delta={}, finish_reason="stop") for i in range(2)])
+                yield ModelResponseStream(choices=[], usage={"total_tokens": 42})
+            pieces = [[], []]
+            async for event in callback.async_post_call_streaming_iterator_hook(None, provider(), data):
+                for choice in event.choices:
+                    pieces[choice.index].append(choice.delta.content or "")
+            self.assertEqual(["".join(p) for p in pieces], expected)
+            self.assertEqual(event.usage.total_tokens, 42)
+
+    async def test_warm_repeated_clean_paragraph_never_reenters_secondary_matcher(self):
+        import copy
+        from unittest.mock import Mock
+        globals_used = self.callbacks[0]._supplement.__globals__
+        data = {"model": "echo", "metadata": {"user_api_key": "test-key"}, "proxy_server_request": {
+            "headers": {"x-openwebui-user-id": "owner", "x-openwebui-chat-id": "warm-repeat"}}}
+        with patch.dict(os.environ, {"PII_NAME_PSEUDONYMS": "1"}):
+            for size in (100, 500, 2000):
+                blocks = [ENGINEER] + ["Принято, продолжай."] * size
+                first = await self.apply(blocks, copy.deepcopy(data), "request")
+                with patch.dict(globals_used, known_spans=Mock(side_effect=AssertionError("warm scan"))), \
+                        patch.object(OPTIONAL_PresidioPIIMasking, "analyze_text", side_effect=AssertionError("warm NER")):
+                    self.assertEqual(await self.apply(blocks, copy.deepcopy(data), "request"), first)
+
     async def test_warm_name_reuses_dictionary_analysis_and_selected_alias(self):
         import copy
         import dialog_names
@@ -111,6 +254,39 @@ class DialogLabels(unittest.IsolatedAsyncioTestCase):
             with patch.object(dialog_names, "analyze", side_effect=AssertionError("reparsed old name")), \
                     patch.object(dialog_names.NameBook, "_choose", side_effect=AssertionError("rebuilt alias")):
                 self.assertEqual(await self.apply([ENGINEER], copy.deepcopy(data), "request"), cached)
+
+    async def test_unrelated_new_name_does_not_rerender_a_warm_long_document(self):
+        import copy
+        import dialog_cache
+        long_text = "Сообщили Ивану. " * 2048
+        data = {"model": "echo", "metadata": {"user_api_key": "test-key"}, "proxy_server_request": {
+            "headers": {"x-openwebui-user-id": "owner", "x-openwebui-chat-id": "long-document"}}}
+        with patch.dict(os.environ, {"PII_NAME_PSEUDONYMS": "1"}):
+            before = await self.apply([ENGINEER, long_text], copy.deepcopy(data), "request")
+            self.assertNotIn("Ивану", before[1])
+            cache = dialog_cache.process_cache()
+            after = await self.apply([ENGINEER, long_text, LEAD], copy.deepcopy(data), "request")
+            self.assertTrue(after[1] is before[1], "the cached document was rebuilt")
+            branch = await self.apply([LEAD, long_text], copy.deepcopy(data), "request")
+            self.assertEqual(branch[1], long_text)
+            self.assertEqual(await self.apply([ENGINEER, long_text], copy.deepcopy(data), "request"), before)
+            self.assertLessEqual(cache.used, cache.limit)
+            self.assertEqual(cache.used, sum(entry.weight for entry in cache.entries.values()))
+            while cache.entries:
+                cache.drop_oldest()
+            self.assertEqual(cache.used, 0)
+
+    async def test_an_initially_ambiguous_confirmed_span_uses_the_later_full_name(self):
+        async def detect(guard, text, **kwargs):
+            return [dict(entity_type="NAME", start=m.start(), end=m.end(), score=1)
+                    for m in re.finditer("Петрову|" + ENGINEER, text)]
+        data = {"model": "echo"}
+        with patch.dict(os.environ, {"PII_NAME_PSEUDONYMS": "1"}), \
+                patch.object(OPTIONAL_PresidioPIIMasking, "analyze_text", detect):
+            line, = await self.apply(["Петрову. " + ENGINEER], data, "request")
+            short, full = line.split(". ")
+            self.assertEqual(short, full.split()[0] + "у")
+            self.assertEqual(await self.apply([short], data, "response"), ["Петрову"])
 
     async def test_warm_ambiguous_name_keeps_neutral_label_without_reparsing(self):
         import copy
@@ -470,7 +646,7 @@ async def check_live_service(url):
     inputs = {"texts": [document]}
     try:
         for callback in callbacks:
-            callback.presidio_analyzer_api_base = callback.presidio_anonymizer_api_base = url
+            callback.presidio_analyzer_api_base = callback.presidio_anonymizer_api_base = url.rstrip("/") + "/"
             if callback.should_run_guardrail(data=data, event_type=GuardrailEventHooks.pre_call):
                 inputs = await callback.apply_guardrail(inputs, data, "request")
         masked, = inputs["texts"]
@@ -480,6 +656,21 @@ async def check_live_service(url):
             if callback.should_run_guardrail(data=data, event_type=GuardrailEventHooks.post_call):
                 inputs = await callback.apply_guardrail(inputs, data, "response")
         assert inputs["texts"] == [document]
+        source = (f"Руководитель проекта — {LEAD}. Позвоните Петрову по тел. +7 914 123-45-67 "
+                  f"или Сидоровой на a.sidorova@example.ru. Исполнитель — {ENGINEER}.")
+        data = {"model": "echo", "metadata": {"user_api_key": "test-key"}, "proxy_server_request": {
+            "headers": {"x-openwebui-user-id": "fixture", "x-openwebui-chat-id": "issue6-live"}}}
+        inputs = {"texts": [source]}
+        for callback in callbacks:
+            if callback.should_run_guardrail(data=data, event_type=GuardrailEventHooks.pre_call):
+                inputs = await callback.apply_guardrail(inputs, data, "request")
+        masked, = inputs["texts"]
+        for original in (*ENGINEER.split(), *LEAD.split(), "Петрову", "Сидоровой", "914", "a.sidorova@example.ru"):
+            assert not re.search(r"\b" + re.escape(original) + r"\b", masked), (original, masked)
+        for callback in callbacks:
+            if callback.should_run_guardrail(data=data, event_type=GuardrailEventHooks.post_call):
+                inputs = await callback.apply_guardrail(inputs, data, "response")
+        assert inputs["texts"] == [source]
     finally:
         for callback in callbacks:
             await callback._close_http_session()

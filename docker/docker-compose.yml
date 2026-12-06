@@ -21,7 +21,7 @@ services:
 
   # ── Ollama — локальный LLM-сервер ────────────────────────────────────────
   ollama:
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.40.21
     container_name: pii_ollama
     restart: unless-stopped
     volumes:
@@ -29,7 +29,7 @@ services:
     ports:
       - "11434:11434"
     healthcheck:
-      # ollama/ollama:latest не содержит curl — используем сам CLI
+      # Проверяем готовность Ollama через CLI.
       test: ["CMD", "ollama", "list"]
       interval: 15s
       timeout: 10s
@@ -37,9 +37,9 @@ services:
       start_period: 20s
     networks: [pii_net]
 
-  # ── Init-контейнер: скачивает gemma3:4b один раз ─────────────────────────
+  # При первом запуске скачиваем основную и служебную модели.
   ollama-init:
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.40.21
     container_name: pii_ollama_init
     depends_on:
       ollama:
@@ -49,7 +49,9 @@ services:
     environment:
       - OLLAMA_HOST=http://ollama:11434
     entrypoint: >
-      sh -c "ollama pull gemma3:4b && ollama pull gemma3:1b && echo '>>> модели готовы <<<'"
+      sh -ec "ollama show gemma4:e4b-it-q4_K_M >/dev/null 2>&1 || ollama pull gemma4:e4b-it-q4_K_M;
+      ollama show gemma3:1b >/dev/null 2>&1 || ollama pull gemma3:1b;
+      echo '>>> модели готовы <<<'"
     restart: "no"
     networks: [pii_net]
 
@@ -94,10 +96,13 @@ services:
       - ./dialog_presidio.py:/app/dialog_presidio.py:ro
       - ./dialog_cache.py:/app/dialog_cache.py:ro
       - ./dialog_names.py:/app/dialog_names.py:ro
+      - ./dialog_tasks.py:/app/dialog_tasks.py:ro
+      - name_registry:/var/lib/pii-names
     environment:
       - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY}
       - PII_DIALOG_CACHE_BYTES=${PII_DIALOG_CACHE_BYTES:-33554432}
       - PII_DIALOG_CACHE_TTL_SECONDS=${PII_DIALOG_CACHE_TTL_SECONDS:-900}
+      - PII_NAME_REGISTRY=/var/lib/pii-names/store/assignments-v1.sqlite
       - PII_NAME_PSEUDONYMS=${PII_NAME_PSEUDONYMS:-1}
       - PII_TRUSTED_SYSTEM_PROMPT=${PII_TRUSTED_SYSTEM_PROMPT:-}
       - UI_USERNAME=${UI_USERNAME:-admin}
@@ -117,7 +122,10 @@ services:
 
   # ── Open WebUI — браузерный интерфейс ────────────────────────────────────
   openwebui:
-    image: ghcr.io/open-webui/open-webui:main
+    build:
+      context: .
+      dockerfile: webui.Dockerfile
+    image: pii-dialog-webui:tasks-v1
     container_name: pii_openwebui
     restart: unless-stopped
     depends_on:
@@ -128,9 +136,12 @@ services:
     environment:
       - OPENAI_API_BASE_URL=http://litellm:4000/v1
       - OPENAI_API_KEY=${LITELLM_MASTER_KEY}
+      - PII_TASK_GATEWAY=http://litellm:4000/v1
+      - PII_TASK_KEY=${LITELLM_MASTER_KEY}
       - ENABLE_FORWARD_USER_INFO_HEADERS=true
       - ENABLE_OLLAMA_API=false
       - WEBUI_AUTH=false
+      - DEFAULT_MODELS=gemma4:e4b
       - TASK_MODEL_EXTERNAL=gemma3:1b
       - ENABLE_PERSISTENT_CONFIG=false
     volumes:
@@ -142,6 +153,7 @@ volumes:
   postgres_data:
   ollama_data:
   openwebui_data:
+  name_registry:
 
 # ── Сеть ──────────────────────────────────────────────────────────────────
 networks:
