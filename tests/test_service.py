@@ -40,6 +40,15 @@ def test_text_without_pii_passes_through(client):
     assert response.json() == {"text": text, "items": []}
 
 
+def test_uri_password_keeps_token_policy_next_to_real_email(client):
+    text = "postgresql://billing:P4ss+word@db.example/app contact: user@example.org"
+    response = client.post("/analyze", json={"text": text, "entities": ["TOKEN", "EMAIL"]})
+    assert response.status_code == 200
+    assert sorted((r["entity_type"], text[r["start"]:r["end"]]) for r in response.json()) == [
+        ("EMAIL", "user@example.org"), ("TOKEN", "P4ss+word"),
+    ]
+
+
 def test_analyzer_reports_each_contact_occurrence_at_its_own_offset(client):
     text = "a.b@example.ru, +7 914 123-45-67; a.b@example.ru, +7 914 123-45-67; xa.b@example.ru"
     response = client.post("/analyze", json={"text": text, "entities": ["EMAIL", "PHONE_NUMBER"]})
