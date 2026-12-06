@@ -53,6 +53,7 @@ class DialogLabels(unittest.IsolatedAsyncioTestCase):
         cls.callbacks = configured_callbacks()
 
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"PII_NAME_PSEUDONYMS": "0"}))
         # Replace the two external PII service calls. LiteLLM loads the actual YAML,
         # applies its configured policy, builds labels and restores the response.
         self.enterContext(patch.object(OPTIONAL_PresidioPIIMasking, "analyze_text", analyze))
@@ -78,6 +79,54 @@ class DialogLabels(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(middle, "Понял.")
         self.assertEqual(await self.apply([f"{engineer} подчиняется {lead}."], data, "response"),
                          [f"{ENGINEER} подчиняется {LEAD}."])
+
+    async def test_case_aware_name_on_the_configured_guardrail(self):
+        data = {"model": "echo"}
+        with patch.dict(os.environ, {"PII_NAME_PSEUDONYMS": "1"}):
+            masked, = await self.apply([ENGINEER], data, "request")
+            self.assertRegex(masked, r"^[А-ЯЁ][а-яё]+ [А-ЯЁ][а-яё]+ [А-ЯЁ][а-яё]+$")
+            self.assertNotEqual(masked, ENGINEER)
+            greeting = "Уважаемый " + " ".join(masked.split()[1:]) + "!"
+            self.assertEqual(await self.apply([greeting], data, "response"), ["Уважаемый Иван Сергеевич!"])
+
+    async def test_literal_alias_in_a_later_block_survives_round_trip_on_a_cache_hit(self):
+        data = {"model": "echo", "metadata": {"user_api_key": "test-key"}, "proxy_server_request": {
+            "headers": {"x-openwebui-user-id": "owner", "x-openwebui-chat-id": "literal"}}}
+        import copy
+        with patch.dict(os.environ, {"PII_NAME_PSEUDONYMS": "1"}):
+            candidate, = await self.apply([ENGINEER], copy.deepcopy(data), "request")
+            fresh = copy.deepcopy(data)
+            actual, literal = await self.apply([ENGINEER, "Шаблон: " + candidate], fresh, "request")
+            self.assertNotEqual(actual, candidate)
+            self.assertEqual(await self.apply([literal + "; " + actual], fresh, "response"),
+                             ["Шаблон: " + candidate + "; " + ENGINEER])
+
+    async def test_warm_name_reuses_dictionary_analysis_and_selected_alias(self):
+        import copy
+        import dialog_names
+        data = {"model": "echo", "metadata": {"user_api_key": "test-key"}, "proxy_server_request": {
+            "headers": {"x-openwebui-user-id": "owner", "x-openwebui-chat-id": "warm-name"}}}
+        with patch.dict(os.environ, {"PII_NAME_PSEUDONYMS": "1"}):
+            cached = await self.apply([ENGINEER], copy.deepcopy(data), "request")
+            with patch.object(dialog_names, "analyze", side_effect=AssertionError("reparsed old name")), \
+                    patch.object(dialog_names.NameBook, "_choose", side_effect=AssertionError("rebuilt alias")):
+                self.assertEqual(await self.apply([ENGINEER], copy.deepcopy(data), "request"), cached)
+
+    async def test_warm_ambiguous_name_keeps_neutral_label_without_reparsing(self):
+        import copy
+        import dialog_names
+        async def ambiguous(guard, text, **kwargs):
+            return [dict(entity_type="NAME", start=0, end=len(text), score=1)]
+        data = {"model": "echo", "metadata": {"user_api_key": "test-key"}, "proxy_server_request": {
+            "headers": {"x-openwebui-user-id": "owner", "x-openwebui-chat-id": "ambiguous"}}}
+        with patch.dict(os.environ, {"PII_NAME_PSEUDONYMS": "1"}), \
+                patch.object(OPTIONAL_PresidioPIIMasking, "analyze_text", ambiguous):
+            first = await self.apply(["Саша"], copy.deepcopy(data), "request")
+            self.assertEqual(first, ["<NAME_1>"])
+            with patch.object(dialog_names, "analyze", side_effect=AssertionError("reparsed ambiguous name")):
+                again = copy.deepcopy(data)
+                self.assertEqual(await self.apply(["Саша"], again, "request"), first)
+                self.assertEqual(await self.apply(first, again, "response"), ["Саша"])
 
     async def test_exact_email_values_and_request_isolation(self):
         first, second = {"model": "echo"}, {"model": "echo"}
@@ -115,6 +164,7 @@ class DialogLabels(unittest.IsolatedAsyncioTestCase):
 
 class DialogCacheContracts(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"PII_NAME_PSEUDONYMS": "0"}))
         self.guard = configured_callbacks()[0]
         self.calls = []
         self.mask_calls = []

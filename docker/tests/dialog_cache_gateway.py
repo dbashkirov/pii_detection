@@ -17,6 +17,26 @@ import yaml
 
 
 NAME = "Анна Петрова"
+LETTER = ("Напиши письмо от имени начальника отдела кадров Сидоровой Анны Викторовны "
+          "сотруднику Петрову Ивану Сергеевичу. Обратись к нему по имени-отчеству.")
+
+
+def provider_letter(text):
+    """A fixed model reply in a *different* case and word order."""
+    import pymorphy3
+    morph = pymorphy3.MorphAnalyzer()
+    def nominative(phrase, gender, case):
+        result = []
+        for word, role in zip(phrase.split(), ("Surn", "Name", "Patr"), strict=True):
+            parse = next(p for p in morph.parse(word) if role in p.tag and p.tag.gender == gender
+                         and p.tag.case == case)
+            result.append(parse.inflect({"nomn", "sing"}).word.capitalize())
+        return result
+    sender, recipient = text.split("отдела кадров ")[1].split(".")[0].split(" сотруднику ")
+    assert not any(word in text for word in ("Петрову", "Ивану", "Сергеевичу", "Сидоровой", "Анны", "Викторовны"))
+    s = nominative(sender, "femn", "gent")
+    r = nominative(recipient, "masc", "datv")
+    return "Уважаемый " + " ".join(r[1:]) + "!\nС уважением, " + " ".join(s[1:] + s[:1]) + "."
 
 
 def run(config_path):
@@ -30,8 +50,17 @@ def run(config_path):
             if self.path == "/analyze":
                 text = data["text"]
                 checks.append(text)
-                pos = text.find(NAME)
-                value = [] if pos < 0 else [dict(entity_type="NAME", start=pos, end=pos + len(NAME), score=1)]
+                if os.getenv("PII_LIVE_ANALYZER"):
+                    req = Request(os.environ["PII_LIVE_ANALYZER"].rstrip("/") + "/analyze",
+                                  data=json.dumps(data).encode(), headers={"Content-Type":"application/json"})
+                    with urlopen(req, timeout=30) as reply:
+                        value = json.load(reply)
+                else:
+                    value = []
+                    for target in (NAME, "Сидоровой Анны Викторовны", "Петрову Ивану Сергеевичу"):
+                        pos = text.find(target)
+                        if pos >= 0:
+                            value.append(dict(entity_type="NAME", start=pos, end=pos + len(target), score=1))
             elif self.path == "/anonymize":
                 masks.append(data["text"])
                 value = {"text": data["text"].replace(NAME, "<NAME>"), "items": []}
@@ -39,11 +68,14 @@ def run(config_path):
                 # The WebUI identity headers are scoped to the guardrail proxy.
                 assert not any(name.lower().startswith("x-openwebui-") for name in self.headers)
                 provider.append(data["messages"])
+                prompt = data["messages"][0]["content"]
+                answer = provider_letter(prompt) if prompt.startswith("Напиши письмо") else "Принято: " + prompt + "."
                 if data.get("stream"):
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.end_headers()
-                    for part, end in [("Принято: <NA", None), ("ME_1>.", None), ("", "stop")]:
+                    split = len(answer) // 2
+                    for part, end in [(answer[:split], None), (answer[split:], None), ("", "stop")]:
                         chunk = dict(id="chatcmpl-demo", object="chat.completion.chunk", created=1,
                                      model="demo", choices=[dict(index=0, finish_reason=end,
                                      delta=dict(role="assistant", content=part))])
@@ -52,7 +84,7 @@ def run(config_path):
                     return
                 value = dict(id="chatcmpl-demo", object="chat.completion", created=1, model="demo",
                              choices=[dict(index=0, finish_reason="stop",
-                                           message=dict(role="assistant", content="Принято: <NAME_1>."))])
+                                           message=dict(role="assistant", content=answer))])
             body = json.dumps(value).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -76,7 +108,7 @@ def run(config_path):
         params.update(presidio_analyzer_api_base=base, presidio_anonymizer_api_base=base)
         settings = Path(work) / "config.yaml"
         settings.write_text(yaml.safe_dump(config))
-        for module in ("dialog_presidio.py", "dialog_cache.py"):
+        for module in ("dialog_presidio.py", "dialog_cache.py", "dialog_names.py"):
             shutil.copyfile(config_path.parent / module, Path(work) / module)
         env = dict(os.environ, LITELLM_LOCAL_MODEL_COST_MAP="True",
                    PYTHONPATH=str(config_path.parent) + os.pathsep + os.getenv("PYTHONPATH", ""))
@@ -122,6 +154,8 @@ def run(config_path):
                 chat = "chat-stream" if streaming else "chat-sync"
                 messages = [{"role":"user", "content":NAME}]
                 answer = turn(messages, chat, streaming)
+                alias = provider[-1][0]["content"]
+                assert alias != NAME and "<" not in alias and len(alias.split()) == 2, alias
                 assert answer == "Принято: Анна Петрова.", answer
                 messages += [{"role":"assistant", "content":answer},{"role":"user", "content":"Продолжи"}]
                 checks.clear()
@@ -129,8 +163,11 @@ def run(config_path):
                 turn(copy.deepcopy(messages), chat)
                 assert checks == ["Продолжи"], (chat, checks)
                 assert masks == [], masks
-                assert [m["content"] for m in provider[-1]] == ["<NAME_1>", "Принято: <NAME_1>.", "Продолжи"]
+                assert [m["content"] for m in provider[-1]] == [alias, "Принято: " + alias + ".", "Продолжи"]
                 print(f"{chat}: only the new user block reached the analyzer.", flush=True)
+                answer = turn([{"role": "user", "content": LETTER}], chat + "-letter", streaming)
+                assert answer == "Уважаемый Иван Сергеевич!\nС уважением, Анна Викторовна Сидорова.", answer
+                print(f"{chat}: issue #3 letter restored in nominative.", flush=True)
         finally:
             process.terminate()
             try:

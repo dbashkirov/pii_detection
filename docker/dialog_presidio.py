@@ -2,12 +2,14 @@
 import hashlib
 import io
 import json
-import re
+import os
+import secrets
 import sys
 import time
 from contextvars import ContextVar
 
 from dialog_cache import process_cache
+from dialog_names import NameBook, UnparsedLabel, bank_words, replacements, scope_seed
 from litellm.exceptions import GuardrailRaisedException
 from litellm.proxy.guardrails.guardrail_hooks.presidio import (
     OPTIONAL_PresidioPIIMasking,
@@ -17,7 +19,11 @@ from litellm.proxy.guardrails.guardrail_hooks.presidio import (
 
 
 _recording = ContextVar("presidio_recording", default=None)
-_label = re.compile(r"<([A-Z][A-Z_0-9]*)_[0-9]+>")
+
+def _next_parent(parent, role, revision):
+    if parent is not None and revision is not None:
+        return hashlib.blake2s(parent + role.encode() + revision.to_bytes(8, "big"), digest_size=16).digest()
+    return None
 
 
 def _plain_roles(inputs, data):
@@ -86,20 +92,17 @@ def _remember_reply(cache, receipt, raw, shown, tokens):
     spans = []
     bindings = {}
     last = offset = 0
-    for match in _label.finditer(raw):
-        original = tokens.get(match[0])
-        if original is None:
-            continue
-        literal = raw[last:match.start()]
+    for start, stop, kind, original in replacements(raw, tokens):
+        literal = raw[last:start]
         if not shown.startswith(literal, offset):
             return
         offset += len(literal)
         if not shown.startswith(original, offset):
             return
-        spans.append((match[1], offset, offset + len(original)))
-        _add_binding(bindings, match[0], *spans[-1])
+        spans.append((kind, offset, offset + len(original)))
+        _add_binding(bindings, raw[start:stop], *spans[-1])
         offset += len(original)
-        last = match.end()
+        last = stop
     if len(shown) - offset == len(raw) - last and shown.startswith(raw[last:], offset):
         namespace, parent = receipt
         key = cache.key(namespace, shown, parent)
@@ -108,7 +111,10 @@ def _remember_reply(cache, receipt, raw, shown, tokens):
         if old is not None and (old.ambiguous or old.spans != plan):
             old.ambiguous = True
             return
-        return cache.put(key, shown, plan, raw if spans else None, tuple(bindings.values()))
+        entry = cache.put(key, shown, plan, raw if spans else None, tuple(bindings.values()))
+        if entry is not None and entry.bank_mask is None and getattr(tokens, "names", None):
+            entry.bank_mask = bank_words(shown)
+        return entry
 
 
 def _add_binding(bindings, label, kind, start, stop):
@@ -140,15 +146,23 @@ def _namespace(guard, data):
 class _NumberedTokens(dict):
     """LiteLLM's label-to-original map, with a request-local index for masking."""
 
-    def __init__(self, existing):
+    def __init__(self, existing, seed):
         super().__init__(existing)
         self.by_value = {
             (label[1:].rsplit("_", 1)[0], original): label
             for label, original in self.items()
         }
         self.next_number = len(self) + 1
+        self.names = NameBook(seed) if os.getenv("PII_NAME_PSEUDONYMS", "1") != "0" else None
 
-    def label_for(self, kind, value):
+    def __bool__(self):
+        return len(self) > 0 or bool(self.names and self.names.reverse)
+
+    def label_for(self, kind, value, hint=None):
+        if kind == "NAME" and self.names is not None:
+            alias = self.names.mask(value, hint)
+            if alias is not None:
+                return alias
         key = (kind, value)
         label = self.by_value.get(key)
         if label is None:
@@ -159,10 +173,28 @@ class _NumberedTokens(dict):
                     break
             self[label] = value
             self.by_value[key] = label
+        if kind == "NAME" and self.names is not None and value in self.names.unparsed:
+            return UnparsedLabel(label)
         return label
 
 
 class DialogPresidio(OPTIONAL_PresidioPIIMasking):
+    @staticmethod
+    def _unmask_pii_text(text, pii_tokens):
+        if not getattr(pii_tokens, "names", None) or not pii_tokens.names.reverse:
+            return OPTIONAL_PresidioPIIMasking._unmask_pii_text(text, pii_tokens)
+        parts = []
+        end = 0
+        for start, stop, _, original in replacements(text, pii_tokens):
+            parts.extend((text[end:start], original))
+            end = stop
+        # Keep the upstream truncated-numbered-token handling on the unmatched tail.
+        tail = text[end:]
+        bracket = tail.rfind("<")
+        if bracket >= 0 and ">" not in tail[bracket:]:
+            tail = tail[:bracket] + OPTIONAL_PresidioPIIMasking._unmask_pii_text(tail[bracket:], pii_tokens)
+        return "".join(parts) + tail
+
     async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
         tokens = (request_data.get("metadata") or {}).get("pii_tokens")
         receipt = getattr(tokens, "reply_parent", None)
@@ -222,6 +254,10 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
                 cache = process_cache()
                 if cache is not None:
                     return await self._prepare_inputs(cache, namespace, inputs, request_data)
+            if self.output_parse_pii and os.getenv("PII_NAME_PSEUDONYMS", "1") != "0":
+                book = self._tokens(request_data).names
+                for text in inputs.get("texts", []):
+                    book.reserved |= bank_words(text)
         return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
 
     async def _prepare_inputs(self, cache, namespace, inputs, data):
@@ -231,37 +267,50 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
         roles = _plain_roles(inputs, data)
         mask_only = all(action == "MASK" for action in self.pii_entities_config.values())
         parent = cache.root if roles and mask_only else None
-        texts = []
+        book = self._tokens(data).names
+        # Reserve literal bank words even in later blocks before allocating the
+        # first alias. A warm block contributes just its bounded bit mask.
+        prepared = []
+        ancestor = parent
         for i, text in enumerate(inputs.get("texts", [])):
             role = roles[i] if roles else None
+            key = cache.key(namespace, text)
+            entry = None
+            if role == "assistant" and ancestor is not None:
+                entry = cache.get(cache.key(namespace, text, ancestor), text)
+                if entry is not None and entry.ambiguous:
+                    entry = None
+            if entry is None:
+                entry = cache.get(key, text)
+            bits = None
+            if book is not None:
+                bits = entry.bank_mask if entry and entry.bank_mask is not None else bank_words(text)
+                book.reserved |= bits
+            prepared.append((role, key, entry, bits, ancestor))
+            trusted = role == "system" and text == cache.system_template
+            ancestor = _next_parent(ancestor, role, 0 if trusted else (entry.revision if entry else None))
+        texts = []
+        for i, text in enumerate(inputs.get("texts", [])):
+            role, key, entry, bits, ancestor = prepared[i]
             if role == "system" and text == cache.system_template:
                 # Revision zero is reserved for the operator's exact static template.
                 value, revision = text, 0
             else:
-                reply = None
-                if parent is not None and role == "assistant":
+                if parent is not None and parent != ancestor and role == "assistant":
                     reply = cache.get(cache.key(namespace, text, parent), text)
-                if reply is not None and not reply.ambiguous:
-                    entry = reply
+                    if reply is not None and not reply.ambiguous:
+                        entry = reply
+                if entry is None:
+                    value, entry, reused = await self._fill(cache, key, text, data, counts)
+                    hits += reused
+                else:
                     value = self._replay(entry, text, data, counts)
                     hits += 1
-                else:
-                    key = cache.key(namespace, text)
-                    entry = cache.get(key, text)
-                    if entry is None:
-                        value, entry, reused = await self._fill(cache, key, text, data, counts)
-                        hits += reused
-                    else:
-                        value = self._replay(entry, text, data, counts)
-                        hits += 1
+                if entry is not None and bits is not None:
+                    entry.bank_mask = bits
                 revision = entry.revision if entry else None
             texts.append(value)
-            if parent is not None:
-                if revision is None:
-                    parent = None
-                else:
-                    parent = hashlib.blake2s(parent + role.encode() + revision.to_bytes(8, "big"),
-                                             digest_size=16).digest()
+            parent = _next_parent(parent, role, revision)
         if parent is not None:
             tokens = self._tokens(data)
             tokens.reply_parent = (namespace, parent)
@@ -304,14 +353,14 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
             capture[0].extend(spans)
         return self._render(text, spans, request_data, masked_entity_count, capture[1] if capture else None)
 
-    @staticmethod
-    def _tokens(request_data):
+    def _tokens(self, request_data):
         data = request_data if request_data is not None else {}
         if data.get("metadata") is None:
             data["metadata"] = {}
         tokens = data["metadata"].get("pii_tokens")
         if not isinstance(tokens, _NumberedTokens):
-            tokens = _NumberedTokens(tokens or {})
+            namespace = _namespace(self, data)
+            tokens = _NumberedTokens(tokens or {}, scope_seed(namespace) if namespace else secrets.token_bytes(16))
             data["metadata"]["pii_tokens"] = tokens
         return tokens
 
@@ -319,7 +368,8 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
         if entry.rendered is not None:
             tokens = self._tokens(data)
             for kind, start, stop, expected, _ in entry.bindings:
-                if tokens.label_for(kind, text[start:stop]) != expected:
+                hint = expected if hasattr(expected, "mention") else None
+                if tokens.label_for(kind, text[start:stop], hint) != expected:
                     break
             else:
                 for kind, _, _, _, count in entry.bindings:

@@ -16,7 +16,8 @@
 <p>В каждой строке события OOM, убийства процессов и рестарты — 0. Сервис распознал контрольное ФИО после нагрузки. На одном клиенте прирост пика от 50 тыс. до 1 млн символов составил 0,30 МиБ при проектном допуске 128 МиБ.</p>
 <p>Каждая точка — отдельный запуск, Linux cgroup v2, swap отключён. Перед замером загружена модель и выполнен короткий запрос. Пик относится ко всему контейнеру с момента запуска; время — от старта группы HTTP-запросов до получения всех результатов, без генерации LLM. Один активный слот обслуживал два одновременных клиента по очереди. Это измерение длинного документа; p95 по растущему диалогу относится к этапу кэширования.</p>
 <h3>Воспроизведение из корня dev</h3><pre>docker build -t pii-issue8:dev -f docker/pii_service/Dockerfile .
-python docker/tests/issue8_resources.py pii-issue8:dev --gateway-image ghcr.io/berriai/litellm:v1.112.2@sha256:3c608333c550304e7fbfa2bcfc0cb9d6a901bba99d9b797d0ea1e3dcb268ed6f</pre>
+docker compose -f docker/docker-compose.yml build litellm
+python docker/tests/issue8_resources.py pii-issue8:dev --gateway-image pii-dialog-litellm:1.112.2-morph</pre>
 <p>Итоговый образ сервиса <code>sha256:8dc325e4180e84aea29e3fa64e133edee7b4d085f373029b5b064788f841306b</code>. Профиль проверяет конкретные глобальные позиции всех ожидаемых адресов. <a href="../docker/tests/issue8_resources.py">Код измерения</a></p></section>
 <section id="contract"><h2>Кто обрабатывает запрос</h2><ol>
 <li><b>LiteLLM.</b> Одно текстовое поле целиком передаётся в PII-сервис. Порог транспорта — 16 МиБ для JSON-экранированного текста. При превышении guardrail прекращает запрос до передачи провайдеру.</li>

@@ -34,6 +34,7 @@ class Entry:
     rendered: str | None
     bindings: tuple
     ambiguous: bool = False
+    bank_mask: int | None = None
 
 
 class DialogCache:
@@ -99,7 +100,8 @@ class DialogCache:
             return None
         if rendered is not None:
             extra = (sys.getsizeof(rendered) + sys.getsizeof(bindings)
-                     + sum(sys.getsizeof(b) + sum(map(sys.getsizeof, b)) for b in bindings))
+                     + sum(sys.getsizeof(b) + sum(map(sys.getsizeof, b))
+                           + getattr(b[3], "retained_bytes", 0) for b in bindings))
             if weight + extra <= self.limit:
                 weight += extra
             else:
