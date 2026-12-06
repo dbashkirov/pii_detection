@@ -7,12 +7,17 @@ import re
 import secrets
 import sys
 import time
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
+
+import aiohttp
+from attr import evolve
+from fastapi import HTTPException
 
 from dialog_tasks import WIRE_HEADER, decode_task, render_task
 from dialog_cache import process_cache
 from dialog_names import NameBook, UnparsedLabel, bank_words, known_spans, replacements, scope_seed
-from litellm.types.utils import ModelResponseStream
+from litellm.types.utils import Delta, ModelResponse, ModelResponseStream
 from litellm.exceptions import GuardrailRaisedException
 from litellm.proxy.guardrails.guardrail_hooks.presidio import (
     OPTIONAL_PresidioPIIMasking,
@@ -243,7 +248,215 @@ class _ReplyTail:
         return "".join(out)
 
 
+_JSON_OUTSIDE = re.compile(r'[^"{}\[\],:]+|.')
+_JSON_STRING = re.compile(r'[^"\\]+')
+_SURROGATE = re.compile(r'[\ud800-\udfff]')
+
+
+class _ToolArguments:
+    """Restore JSON string values across deltas, leaving keys and structure intact."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.containers = []
+        self.key = False
+        self.in_string = False
+        self.value = None
+        self.escape = ""
+
+    def _emit(self, text, tokens, final=False):
+        # Escape after restoration: an original value can contain a quote or newline.
+        value = self.value.feed(text, tokens, final=final)
+        encoded = json.dumps(value, ensure_ascii=False)[1:-1]
+        return _SURROGATE.sub(lambda m: f"\\u{ord(m[0]):04x}", encoded)
+
+    def feed(self, text, tokens, final=False):
+        text = self.escape + text
+        self.escape = ""
+        out = []
+        pos = 0
+        while pos < len(text):
+            char = text[pos]
+            if not self.in_string:
+                token = _JSON_OUTSIDE.match(text, pos)[0]
+                out.append(token)
+                pos += len(token)
+                if token == '"':
+                    self.in_string = True
+                    self.value = None if self.key else _ReplyTail(self.limit)
+                elif token in ("{", "["):
+                    self.containers.append(token)
+                    self.key = token == "{"
+                elif token in ("}", "]") and self.containers:
+                    self.containers.pop()
+                elif token in (":", ","):
+                    self.key = token == "," and self.containers[-1:] == ["{"]
+            elif char == '"':
+                if self.value is not None:
+                    out.append(self._emit("", tokens, final=True))
+                self.value = None
+                self.in_string = False
+                out.append(char)
+                pos += 1
+            elif char == "\\":
+                size = 6 if text[pos + 1:pos + 2] == "u" else 2
+                raw = text[pos:pos + size]
+                if len(raw) < size:
+                    self.escape = raw
+                    break
+                if self.value is None:
+                    out.append(raw)
+                else:
+                    try:
+                        decoded = json.loads('"' + raw + '"')
+                    except ValueError:
+                        out.extend((self._emit("", tokens, final=True), raw))
+                    else:
+                        out.append(self._emit(decoded, tokens))
+                pos += size
+            else:
+                literal = _JSON_STRING.match(text, pos)[0]
+                out.append(literal if self.value is None else self._emit(literal, tokens))
+                pos += len(literal)
+        if final:
+            if self.value is not None:
+                out.append(self._emit("", tokens, final=True))
+            out.append(self.escape)
+            self.escape = ""
+        return "".join(out)
+
+
+class _ChoiceReply:
+    """Independent tails for the fields and parallel calls of a single choice."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.fields = {}
+        self.calls = {}
+
+    def restore(self, delta, tokens, final):
+        updates = {}
+        for field in ("content", "reasoning_content"):
+            part = getattr(delta, field, None)
+            if isinstance(part, str) or (final and field in self.fields):
+                if field not in self.fields:
+                    self.fields[field] = _ReplyTail(self.limit)
+                value = self.fields[field].feed(part or "", tokens, final=final)
+                if part is not None or value:
+                    updates[field] = value
+        calls = []
+        for call in delta.tool_calls or ():
+            fn = call.function
+            if fn is not None and isinstance(fn.arguments, str):
+                if call.index not in self.calls:
+                    self.calls[call.index] = _ToolArguments(self.limit)
+                value = self.calls[call.index].feed(fn.arguments, tokens)
+                call = call.model_copy(update={"function": fn.model_copy(update={"arguments": value})})
+            calls.append(call)
+        if final:
+            for index, stream in self.calls.items():
+                rest = stream.feed("", tokens, final=True)
+                if rest:
+                    calls.extend(Delta(tool_calls=[dict(index=index, function={"arguments": rest})]).tool_calls)
+        if calls:
+            updates["tool_calls"] = calls
+        return delta.model_copy(update=updates) if updates else delta
+
+
+class _PresidioConnection:
+    def __init__(self, session):
+        self.session = session
+
+    def post(self, url, **kwargs):
+        timeout = kwargs.get("timeout", self.session.timeout)
+        kwargs["timeout"] = evolve(timeout, connect=min(timeout.connect or 2.0, 2.0))
+        return self.session.post(url, raise_for_status=self._service_status, **kwargs)
+
+    @staticmethod
+    async def _service_status(response):
+        if response.status == 413 or response.status >= 500:
+            response.release()
+            response.raise_for_status()
+
+
 class DialogPresidio(OPTIONAL_PresidioPIIMasking):
+    @property
+    def use_native_lifecycle_hooks(self):
+        # A custom Presidio integration is registered as one input/output callback.
+        # Its generic response translator never visits a reasoning-only choice.
+        return bool(self.output_parse_pii and not self.apply_to_output)
+
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        from litellm.proxy.utils import unified_guardrail
+        data["guardrail_to_apply"] = self
+        return await unified_guardrail.async_pre_call_hook(user_api_key_dict, cache, data, call_type)
+
+    async def async_moderation_hook(self, data, user_api_key_dict, call_type):
+        from litellm.proxy.utils import unified_guardrail
+        data["guardrail_to_apply"] = self
+        return await unified_guardrail.async_moderation_hook(data, user_api_key_dict, call_type)
+
+    @asynccontextmanager
+    async def _get_session_iterator(self):
+        async with super()._get_session_iterator() as session:
+            yield _PresidioConnection(session)
+
+    async def check_pii(self, *args, **kwargs):
+        try:
+            return await super().check_pii(*args, **kwargs)
+        except Exception as exc:
+            # Presidio wraps transport failures; keep remote diagnostics out of chat.
+            cause = exc
+            while cause is not None:
+                if isinstance(cause, aiohttp.ClientResponseError):
+                    if cause.status == 413:
+                        raise HTTPException(413, "Документ слишком велик для проверки персональных данных") from None
+                    if cause.status == 504:
+                        raise HTTPException(504, "Истекло время проверки персональных данных") from None
+                    if cause.status >= 500:
+                        raise HTTPException(503, "Сервис проверки персональных данных недоступен") from None
+                if isinstance(cause, (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError)):
+                    raise HTTPException(503, "Сервис проверки персональных данных недоступен") from None
+                if isinstance(cause, TimeoutError):
+                    raise HTTPException(504, "Истекло время проверки персональных данных") from None
+                cause = cause.__cause__
+            raise
+
+    async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        if not isinstance(response, ModelResponse):
+            # Preserve endpoint-specific translation for non-Chat-Completions APIs.
+            from litellm.proxy.utils import unified_guardrail
+            return await unified_guardrail.async_post_call_success_hook(
+                dict(data, guardrail_to_apply=self), user_api_key_dict, response)
+        tokens = (data.get("metadata") or {}).get("pii_tokens")
+        limit = max(260, max(map(len, tokens), default=0)) if tokens else 260
+        for choice in response.choices:
+            message = getattr(choice, "message", None)
+            if message is None:
+                continue
+            raw = message.content
+            if tokens:
+                if isinstance(raw, str):
+                    message.content = self._unmask_pii_text(raw, tokens)
+                elif isinstance(raw, list):
+                    for item in raw:
+                        if isinstance(item, dict) and isinstance(item.get("text"), str):
+                            item["text"] = self._unmask_pii_text(item["text"], tokens)
+                reasoning = getattr(message, "reasoning_content", None)
+                if isinstance(reasoning, str):
+                    message.reasoning_content = self._unmask_pii_text(reasoning, tokens)
+                for call in message.tool_calls or ():
+                    fn = call.function
+                    if fn is not None and isinstance(fn.arguments, str):
+                        fn.arguments = _ToolArguments(limit).feed(fn.arguments, tokens, final=True)
+            receipt = getattr(tokens, "reply_parent", None)
+            if (receipt and isinstance(raw, str) and len(response.choices) == 1
+                    and choice.finish_reason in ("stop", "length") and not message.tool_calls):
+                cache = process_cache()
+                if cache is not None:
+                    _remember_reply(cache, receipt, raw, message.content, tokens)
+        return response
+
     @staticmethod
     def _unmask_pii_text(text, pii_tokens):
         return _restore(text, pii_tokens, final=True)
@@ -263,14 +476,13 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
                 continue
             choices = []
             for choice in chunk.choices:
-                delta = choice.delta
-                content = delta.content
-                tail = tails.setdefault(choice.index, _ReplyTail(limit))
-                ready = tail.feed(content or "", tokens, final=choice.finish_reason is not None)
-                if choice.finish_reason is not None:
+                if choice.index not in tails:
+                    tails[choice.index] = _ChoiceReply(limit)
+                final = choice.finish_reason is not None
+                delta = tails[choice.index].restore(choice.delta, tokens, final)
+                if final:
                     tails.pop(choice.index)
-                if ready or content is not None:
-                    delta = delta.model_copy(update={"content": ready})
+                if delta is not choice.delta:
                     choice = choice.model_copy(update={"delta": delta})
                 choices.append(choice)
             last = chunk
@@ -278,12 +490,22 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
         # A provider may close cleanly without a terminal event. Deliver the
         # remaining text but do not manufacture a finish reason or a receipt.
         for index, tail in tails.items():
-            ready = tail.feed("", tokens, final=True)
-            if ready:
+            delta = tail.restore(Delta(), tokens, final=True)
+            if delta.content or getattr(delta, "reasoning_content", None) or delta.tool_calls:
                 yield ModelResponseStream(id=last.id, model=last.model, created=last.created,
-                                          choices=[dict(index=index, finish_reason=None, delta={"content": ready})])
+                                          choices=[dict(index=index, finish_reason=None, delta=delta)])
 
     async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+        from litellm.proxy.utils import ProxyLogging, unified_guardrail
+        # Native Chat Completions use our field-aware iterator. Retain the proxy's
+        # provider-specific stream translation on endpoints such as /v1/messages.
+        if (user_api_key_dict is not None and not self.mask_response_content
+                and ProxyLogging._stream_requires_guardrail_translation(user_api_key_dict)):
+            async for chunk in unified_guardrail.async_post_call_streaming_iterator_hook(
+                    user_api_key_dict, response, request_data, guardrail_to_apply=self,
+                    buffer_until_moderated_default=True):
+                yield chunk
+            return
         tokens = (request_data.get("metadata") or {}).get("pii_tokens")
         receipt = getattr(tokens, "reply_parent", None)
         cache = process_cache() if receipt else None

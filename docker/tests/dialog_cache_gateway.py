@@ -74,7 +74,14 @@ def run(config_path):
                 provider.append(data["messages"])
                 prompt = data["messages"][0]["content"]
                 answer = provider_letter(prompt) if prompt.startswith("Напиши письмо") else "Принято: " + prompt + "."
-                if data.get("stream"):
+                if prompt.startswith("Проверь поля"):
+                    response_message = dict(role="assistant", content=None, reasoning_content=prompt)
+                    if "инструмента" in prompt:
+                        response_message["tool_calls"] = [dict(id="tool1", type="function", function=dict(
+                            name="save", arguments=json.dumps({"person": prompt}, ensure_ascii=False)))]
+                    value = dict(id="chatcmpl-fields", object="chat.completion", created=1, model="demo",
+                                 choices=[dict(index=0, finish_reason="stop", message=response_message)])
+                elif data.get("stream"):
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.end_headers()
@@ -86,9 +93,10 @@ def run(config_path):
                         self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
                     self.wfile.write(b"data: [DONE]\n\n")
                     return
-                value = dict(id="chatcmpl-demo", object="chat.completion", created=1, model="demo",
-                             choices=[dict(index=0, finish_reason="stop",
-                                           message=dict(role="assistant", content=answer))])
+                else:
+                    value = dict(id="chatcmpl-demo", object="chat.completion", created=1, model="demo",
+                                 choices=[dict(index=0, finish_reason="stop",
+                                               message=dict(role="assistant", content=answer))])
             body = json.dumps(value).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -156,6 +164,18 @@ def run(config_path):
                                     pieces.append(choices[0]["delta"].get("content") or "")
                         return "".join(pieces)
                     return json.load(reply)["choices"][0]["message"]["content"]
+            for kind in ("рассуждения", "инструмента"):
+                prompt = "Проверь поля " + kind + " для " + NAME
+                req = Request(gateway + "/v1/chat/completions",
+                              data=json.dumps(dict(model="demo", messages=[dict(role="user", content=prompt)])).encode(),
+                              headers={"Content-Type": "application/json", "Authorization": "Bearer sk-local-fixture"})
+                with urlopen(req, timeout=30) as reply:
+                    message = json.load(reply)["choices"][0]["message"]
+                assert NAME not in provider[-1][0]["content"]
+                assert message["reasoning_content"] == prompt, message
+                if kind == "инструмента":
+                    fn = message["tool_calls"][0]["function"]
+                    assert fn["name"] == "save" and json.loads(fn["arguments"]) == {"person": prompt}
             prefix, suffix = "начало шаблона документа ", " конец шаблона документа"
             edits = [prefix + str(i) + NAME + suffix for i in range(5)]
             checks.clear()

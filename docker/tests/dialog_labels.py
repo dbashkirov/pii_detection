@@ -206,6 +206,51 @@ class DialogLabels(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("".join(c.choices[0].delta.content or "" for c in chunks), "^Петров" + r"\_" + "Иван!")
         self.assertEqual(chunks[-1].choices[0].finish_reason, "stop")
 
+    async def test_interleaved_reasoning_and_parallel_tool_arguments(self):
+        from litellm.types.utils import ModelResponseStream
+        data = {"model": "echo"}
+        with patch.dict(os.environ, {"PII_NAME_PSEUDONYMS": "1"}):
+            name, = await self.apply([ENGINEER], data, "request")
+        tokens = data["metadata"]["pii_tokens"]
+        private = 'отдел "А"\\архив\nэтаж 2'
+        marker = tokens.label_for("ADDRESS", private)
+        surname = name.split()[0]
+        # A schema key may happen to match an alias. Only string values are personal data.
+        args = [json.dumps({surname: [surname, marker]}), json.dumps({"to": marker})]
+        async def provider():
+            for i in range(max(len(surname), *map(len, args))):
+                calls = [dict(index=j, function={"arguments": a[i]}) for j, a in enumerate(args) if i < len(a)]
+                delta = dict(tool_calls=calls or None, reasoning_content=surname[i:i+1])
+                yield ModelResponseStream(choices=[dict(index=0, delta=delta, finish_reason=None)])
+            yield ModelResponseStream(choices=[dict(index=0, delta={}, finish_reason="tool_calls")])
+        parts = ["", ""]
+        reasoning = ""
+        async for event in self.callbacks[-1].async_post_call_streaming_iterator_hook(None, provider(), data):
+            delta = event.choices[0].delta
+            reasoning += getattr(delta, "reasoning_content", "") or ""
+            for call in delta.tool_calls or []:
+                parts[call.index] += call.function.arguments or ""
+        self.assertEqual(reasoning, "Петров")
+        self.assertEqual([json.loads(s) for s in parts], [{surname: ["Петров", private]}, {"to": private}])
+        self.assertEqual(event.choices[0].finish_reason, "tool_calls")
+
+    async def test_reasoning_only_and_json_tool_reply(self):
+        from litellm.types.utils import ModelResponse
+        data = {"model": "echo"}
+        marker, = await self.apply(["User@example.ru"], data, "request")
+        quoted = data["metadata"]["pii_tokens"].label_for("ADDRESS", 'ул. "Мира"')
+        response = ModelResponse(choices=[
+            dict(index=0, message=dict(role="assistant", content=None, reasoning_content=marker)),
+            dict(index=1, message=dict(role="assistant", content=None, tool_calls=[
+                dict(id="tc1", type="function", function=dict(name="send", arguments=json.dumps({marker: quoted})))
+            ])),
+        ])
+        result = await self.callbacks[-1].async_post_call_success_hook(data, None, response)
+        self.assertEqual(result.choices[0].message.reasoning_content, "User@example.ru")
+        call = result.choices[1].message.tool_calls[0]
+        self.assertEqual((call.id, call.function.name), ("tc1", "send"))
+        self.assertEqual(json.loads(call.function.arguments), {marker: 'ул. "Мира"'})
+
     async def test_stream_choices_usage_and_long_identifiers(self):
         from litellm.types.utils import ModelResponseStream
         callback = self.callbacks[-1]
@@ -603,6 +648,70 @@ class DialogCacheContracts(unittest.IsolatedAsyncioTestCase):
 
 
 class DialogTransport(unittest.IsolatedAsyncioTestCase):
+    async def test_service_errors_reach_client_without_echoing_input(self):
+        from aiohttp import web
+        from fastapi import HTTPException
+
+        async def service(request):
+            return web.Response(status=int(request.match_info["status"]), text="private diagnostic")
+
+        app = web.Application()
+        app.router.add_post("/{status}/analyze", service)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        guard = configured_callbacks()[0]
+        self.addAsyncCleanup(guard._close_http_session)
+        for status, expected in ((503, 503), (500, 503), (504, 504), (413, 413)):
+            with self.subTest(status=status):
+                guard.presidio_analyzer_api_base = f"http://127.0.0.1:{runner.addresses[0][1]}/{status}/"
+                with self.assertRaises(HTTPException) as error:
+                    await guard.apply_guardrail({"texts": ["private"]}, {}, "request")
+                self.assertEqual(error.exception.status_code, expected)
+                self.assertNotIn("private", str(error.exception.detail))
+
+    async def test_unavailable_analyzer_fails_closed_during_dns(self):
+        import aiohttp
+        from fastapi import HTTPException
+
+        class StalledResolver(aiohttp.abc.AbstractResolver):
+            async def resolve(self, *args, **kwargs):
+                await asyncio.sleep(30)
+                return []
+
+            async def close(self):
+                pass
+
+        guard = configured_callbacks()[0]
+        guard._http_session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(resolver=StalledResolver()))
+        self.addAsyncCleanup(guard._close_http_session)
+        guard.presidio_analyzer_api_base = "http://offline.test/"
+        with self.assertRaises(HTTPException) as error:
+            await asyncio.wait_for(guard.apply_guardrail({"texts": ["private"]}, {}, "request"), timeout=4.5)
+        self.assertEqual(error.exception.status_code, 503)
+
+    async def test_connected_analyzer_has_time_to_finish(self):
+        from aiohttp import web
+        from fastapi import HTTPException
+        async def service(request):
+            await asyncio.sleep(2.3)
+            return web.json_response([])
+        app = web.Application()
+        app.router.add_post("/analyze", service)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        guard = configured_callbacks()[0]
+        self.addAsyncCleanup(guard._close_http_session)
+        guard.presidio_analyzer_api_base = f"http://127.0.0.1:{runner.addresses[0][1]}/"
+        result = await guard.apply_guardrail({"texts": ["документ"]}, {}, "request")
+        self.assertEqual(result["texts"], ["документ"])
+        with patch.object(guard, "timeout", 0.1), self.assertRaises(HTTPException) as error:
+            await guard.apply_guardrail({"texts": ["следующий документ"]}, {}, "request")
+        self.assertEqual(error.exception.status_code, 504)
+
     async def test_service_owns_window_boundaries(self):
         from aiohttp import web
 
