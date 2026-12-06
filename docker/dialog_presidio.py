@@ -106,12 +106,13 @@ def _remember_reply(cache, receipt, raw, shown, tokens):
     if len(shown) - offset == len(raw) - last and shown.startswith(raw[last:], offset):
         namespace, parent = receipt
         key = cache.key(namespace, shown, parent)
-        old = cache.get(key, shown)
+        old = cache.get(key)
         plan = tuple(spans)
-        if old is not None and (old.ambiguous or old.spans != plan):
+        if old is not None and (old.ambiguous or old.spans != plan
+                                or (plan and old.rendered != raw)):
             old.ambiguous = True
             return
-        entry = cache.put(key, shown, plan, raw if spans else None, tuple(bindings.values()))
+        entry = cache.put(key, plan, raw if spans else None, tuple(bindings.values()))
         if entry is not None and entry.bank_mask is None and getattr(tokens, "names", None):
             entry.bank_mask = bank_words(shown)
         return entry
@@ -277,11 +278,11 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
             key = cache.key(namespace, text)
             entry = None
             if role == "assistant" and ancestor is not None:
-                entry = cache.get(cache.key(namespace, text, ancestor), text)
+                entry = cache.get(cache.key(namespace, text, ancestor))
                 if entry is not None and entry.ambiguous:
                     entry = None
             if entry is None:
-                entry = cache.get(key, text)
+                entry = cache.get(key)
             bits = None
             if book is not None:
                 bits = entry.bank_mask if entry and entry.bank_mask is not None else bank_words(text)
@@ -296,10 +297,9 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
                 # Revision zero is reserved for the operator's exact static template.
                 value, revision = text, 0
             else:
-                if parent is not None and parent != ancestor and role == "assistant":
-                    reply = cache.get(cache.key(namespace, text, parent), text)
-                    if reply is not None and not reply.ambiguous:
-                        entry = reply
+                if role == "assistant" and (parent != ancestor or (entry and entry.ambiguous)):
+                    reply = cache.get(cache.key(namespace, text, parent)) if parent is not None else None
+                    entry = reply if reply is not None and not reply.ambiguous else cache.get(key)
                 if entry is None:
                     value, entry, reused = await self._fill(cache, key, text, data, counts)
                     hits += reused
@@ -327,7 +327,7 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
 
     async def _fill(self, cache, key, text, data, counts):
         async with cache.filling(key):
-            entry = cache.get(key, text)
+            entry = cache.get(key)
             if entry is not None:
                 return self._replay(entry, text, data, counts), entry, True
 
@@ -340,7 +340,7 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
                 _recording.reset(marker)
             entry = None
             if spans or value == text:
-                entry = cache.put(key, text, tuple(spans), value if spans else None, tuple(bindings.values()))
+                entry = cache.put(key, tuple(spans), value if spans else None, tuple(bindings.values()))
             return value, entry, False
 
     def _finalize_presidio_anonymize_numbered_tokens(

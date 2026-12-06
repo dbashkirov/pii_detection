@@ -38,10 +38,6 @@ class Entry:
 
 
 class DialogCache:
-    # Keep alternate edits in the same cheap bucket without scanning every
-    # equal-length document in a chat on an unlucky input.
-    bucket_slots = range(4)
-
     def __init__(self, loop):
         self.loop = loop
         self.limit = int(os.getenv("PII_DIALOG_CACHE_BYTES", 32 << 20))
@@ -57,10 +53,8 @@ class DialogCache:
         self.system_template = os.getenv("PII_TRUSTED_SYSTEM_PROMPT") or None
 
     @staticmethod
-    def key(namespace, text, parent=b""):
-        # A bucket selector, never proof of equality. Bound the bytes hashed
-        # even when several revisions of a very large file have the same edges.
-        return (namespace, parent, len(text), text[:16], text[-16:])
+    def key(namespace, text, parent=None):
+        return (namespace, parent, text)
 
     def drop_oldest(self):
         _, old = self.entries.popitem(last=False)
@@ -76,54 +70,44 @@ class DialogCache:
                 break
             self.drop_oldest()
 
-    def get(self, key, text):
+    def get(self, key):
         now = self.loop.time()
-        for slot in self.bucket_slots:
-            location = key, slot
-            item = self.entries.get(location)
-            if item is not None and item.expires > now and item.text == text:
-                item.expires = now + self.ttl
-                self.entries.move_to_end(location)
-                return item
-        return None
+        item = self.entries.get(key)
+        if item is None or item.expires <= now:
+            return None
+        item.expires = now + self.ttl
+        self.entries.move_to_end(key)
+        return item
 
-    def put(self, key, text, spans, rendered=None, bindings=()):
-        existing = self.get(key, text)
+    def put(self, key, spans, rendered=None, bindings=()):
+        existing = self.get(key)
         if existing is not None and existing.spans == spans:
             return existing
+        # Remove the old key object as well, even if its replacement cannot fit.
+        old = self.entries.pop(key, None)
+        if old is not None:
+            self.used -= old.weight
+        text = key[2]
         # Charge retained strings and nested span coordinates as well as an
-        # allowance for the LRU node, namespace, bucket and entry objects.
+        # allowance for the LRU node, key tuple and entry objects.
         weight = (640 + sum(sys.getsizeof(x) for x in key)
-                  + sys.getsizeof(text) + sys.getsizeof(spans)
+                  + sys.getsizeof(spans)
                   + sum(sys.getsizeof(s) + sum(map(sys.getsizeof, s)) for s in spans))
         if weight > self.limit or self.ttl == 0:
             return None
         if rendered is not None:
-            extra = (sys.getsizeof(rendered) + sys.getsizeof(bindings)
+            extra = ((0 if rendered is text else sys.getsizeof(rendered)) + sys.getsizeof(bindings)
                      + sum(sys.getsizeof(b) + sum(map(sys.getsizeof, b))
                            + getattr(b[3], "retained_bytes", 0) for b in bindings))
             if weight + extra <= self.limit:
                 weight += extra
             else:
                 rendered, bindings = None, ()
-        oldest = math.inf
-        for slot in self.bucket_slots:
-            location = key, slot
-            candidate = self.entries.get(location)
-            if candidate is existing and existing is not None:
-                target = location
-                break
-            expires = candidate.expires if candidate is not None else -math.inf
-            if expires < oldest:
-                oldest, target = expires, location
-        old = self.entries.pop(target, None)
-        if old is not None:
-            self.used -= old.weight
         while self.used + weight > self.limit:
             self.drop_oldest()
         self.serial += 1
         entry = Entry(text, spans, self.serial, weight, self.loop.time() + self.ttl, rendered, bindings)
-        self.entries[target] = entry
+        self.entries[key] = entry
         self.used += weight
         if self.timer is None:
             self.timer = self.loop.call_at(entry.expires, self.expire)

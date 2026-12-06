@@ -388,6 +388,25 @@ class DialogCacheContracts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, [shown])
         self.assertEqual(data["messages"][-1]["content"], "Ответ: <NAME_1>.")
 
+    async def test_different_provider_labels_for_the_same_spans_require_analysis(self):
+        from dialog_cache import process_cache
+        from dialog_presidio import _remember_reply
+        from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+        handler = OpenAIChatCompletionsHandler()
+        data = self.request()
+        data["messages"] = [{"role": "user", "content": "Кто ответил?"}]
+        await handler.process_input_messages(data, self.guard)
+        receipt = data["metadata"]["pii_tokens"].reply_parent
+        for label in ("<NAME_1>", "<NAME_2>"):
+            _remember_reply(process_cache(), receipt, label, LEAD, {label: LEAD})
+        next_turn = self.request()
+        next_turn["messages"] = [{"role": "user", "content": "Кто ответил?"},
+                                 {"role": "assistant", "content": LEAD}]
+        self.calls.clear()
+        await handler.process_input_messages(next_turn, self.guard)
+        self.assertEqual(self.calls, [LEAD])
+        self.assertEqual(next_turn["messages"][-1]["content"], "<NAME_1>")
+
     async def test_model_origin_does_not_authorize_an_identical_user_message(self):
         from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
         from litellm import ModelResponse

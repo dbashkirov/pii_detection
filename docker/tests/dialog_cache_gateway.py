@@ -150,6 +150,23 @@ def run(config_path):
                                     pieces.append(choices[0]["delta"].get("content") or "")
                         return "".join(pieces)
                     return json.load(reply)["choices"][0]["message"]["content"]
+            prefix, suffix = "начало шаблона документа ", " конец шаблона документа"
+            edits = [prefix + str(i) + NAME + suffix for i in range(5)]
+            checks.clear()
+            masked = []
+            for text in edits:
+                turn([{"role": "user", "content": text}], "document-edits")
+                sent = provider[-1][0]["content"]
+                assert NAME not in sent
+                masked.append(sent)
+            assert checks == edits, checks
+            checks.clear()
+            for text, expected in zip(edits, masked, strict=True):
+                turn([{"role": "user", "content": text}], "document-edits")
+                assert provider[-1][0]["content"] == expected
+            assert not checks, checks
+            print("Five document edits replayed without analyzer calls.", flush=True)
+
             for streaming in (False, True):
                 chat = "chat-stream" if streaming else "chat-sync"
                 messages = [{"role":"user", "content":NAME}]
