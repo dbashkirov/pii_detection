@@ -83,6 +83,14 @@ def scope_seed(namespace):
     return hashlib.blake2b(namespace, key=_secret, digest_size=16).digest()
 
 
+def contains_bound_marker(text, tokens):
+    for match in _numbered.finditer(text):
+        label = match[0]
+        if label in tokens or (tokens.names and label.replace("<PU_", "<PN_", 1) in tokens.names.reverse):
+            return True
+    return False
+
+
 def replacements(text, tokens):
     numbered = ((m.start(), m.end(), m[1], tokens[m[0]]) for m in _numbered.finditer(text) if m[0] in tokens)
     book = getattr(tokens, "names", None)
@@ -171,12 +179,42 @@ def _word_options(word):
     return options
 
 
-def analyze(text):
+_LEFT_GOVERNOR = re.compile(r"\b([А-Яа-яЁё]+)(?:[ \t]*([–—-])[ \t]*|[ \t]+)\Z")
+_GOVERNED_CASE = {"к": "datv", "ко": "datv", "у": "gent", "для": "gent", "без": "gent", "от": "gent"}
+
+
+def local_governor(text, start):
+    head = _LEFT_GOVERNOR.search(text, max(0, start - 64), start)
+    if head:
+        word = head[1].lower()
+        if head[2] or word in _GOVERNED_CASE:
+            return word, bool(head[2])
+    return None
+
+
+def _governed_cases(governor):
+    word, dashed = governor
+    if not dashed:
+        return {_GOVERNED_CASE[word]}
+    # An appositive can share case with an animate noun of either gender.
+    # Require all dictionary readings to support that construction.
+    readings = _morph().parse(word)
+    if all(len(p.methods_stack) == 1 and isinstance(p.methods_stack[0][0], DictionaryAnalyzer)
+           and p.tag.POS == "NOUN" and p.tag.animacy == "anim" and p.tag.number == "sing"
+           and p.tag.case in CASES and not p.tag.grammemes.intersection((S, N, P, "Geox", "Orgn"))
+           for p in readings):
+        return {p.tag.case for p in readings}
+    return None
+
+
+def analyze(text, allowed_cases=None):
     if len(text) > 128 or not re.fullmatch(WORD + "(?: " + WORD + "){0,2}", text):
         return None
     candidates = {}
     options = [_word_options(word) for word in text.split()]
     for case in CASES:
+        if allowed_cases and case not in allowed_cases:
+            continue
         for parts in itertools.product(*(word[case] for word in options)):
             roles = tuple(p[0] for p in parts)
             genders = {p[1] for p in parts if p[1] is not None}
@@ -411,16 +449,21 @@ class NameBook:
         self.components[cache_key] = forms, slot
         return forms, slot
 
-    def mask(self, text, hint=None):
+    def mask(self, text, hint=None, governor=None):
         if len(text) > 128 or not (text.istitle() or text.isupper()):
             return None
         surface = text.title()
         known = self.sources.get(surface)
         if known:
             return _styled(known, text)
-        if text in self.observed:
-            return self.observed[text]
+        observation = (text, governor) if governor else text
+        if observation in self.observed:
+            return self.observed[observation]
         mention = hint if isinstance(hint, Mention) else hint.mention if hint is not None else analyze(text)
+        if mention is None and governor and hint is None:
+            cases = _governed_cases(governor)
+            if cases:
+                mention = analyze(text, cases)
         result = None
         if mention is None:
             self.unparsed.add(text)
@@ -439,7 +482,7 @@ class NameBook:
                     words.append(_styled(self.sources[sample.title()], sample))
             if len(words) == len(mention.roles):
                 result = Alias(" ".join(words), mention, tuple(choices), self.seed)
-        self.observed[text] = result
+        self.observed[observation] = result
         return result
 
     def _original(self, word):

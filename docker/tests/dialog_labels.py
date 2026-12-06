@@ -48,6 +48,42 @@ def configured_callbacks():
 
 
 class DialogLabels(unittest.IsolatedAsyncioTestCase):
+    async def test_case_government_in_both_cases_and_warm_replay(self):
+        import copy
+        async def detected(guard, text, **kwargs):
+            return [dict(entity_type="NAME", start=m.start(), end=m.end(), score=1)
+                    for m in re.finditer(r"Валентин[ау] Белов[ау]", text)]
+        data = {"model": "echo", "metadata": {"user_api_key": "test-key"}, "proxy_server_request": {
+            "headers": {"x-openwebui-user-id": "owner", "x-openwebui-chat-id": "kinship"}}}
+        first, second = "Жена — Валентина Белова.", "Пригласили жену — Валентину Белову."
+        controls = ["В списке Валентина Белова.", "Жена приехала. Валентина Белова.",
+                    "Книга — Валентина Белова.", "Пришли гости — Валентина Белова."]
+        with patch.dict(os.environ, {"PII_NAME_PSEUDONYMS": "1"}), \
+                patch.object(OPTIONAL_PresidioPIIMasking, "analyze_text", detected):
+            for attempt in range(2):
+                turn = copy.deepcopy(data)
+                lines = [*controls, first, second]
+                result = await self.apply(lines, turn, "request")
+                for masked in result[:len(controls)]:
+                    self.assertRegex(masked, r"<NAME_\d+>")
+                nominative = result[-2].split("— ")[1][:-1]
+                accusative = result[-1].split("— ")[1][:-1]
+                self.assertRegex(nominative, r"^[А-ЯЁ][а-яё]+ [А-ЯЁ][а-яё]+$")
+                self.assertNotEqual(nominative, "Валентина Белова")
+                self.assertNotEqual(accusative, nominative)
+                self.assertEqual(await self.apply([accusative, nominative], turn, "response"),
+                                 ["Валентину Белову", "Валентина Белова"])
+                masculine, = await self.apply(["Едем к Валентину Белову."], turn, "request")
+                alias = masculine.removeprefix("Едем к ").removesuffix(".")
+                self.assertRegex(alias, r"^[А-ЯЁ][а-яё]+ [А-ЯЁ][а-яё]+$")
+                self.assertNotEqual(alias, accusative)
+                self.assertEqual(await self.apply([alias], turn, "response"), ["Валентину Белову"])
+                for head in ("Победительница", "Врач", "Докладчик"):
+                    notice, = await self.apply([head + " — Валентина Белова."], turn, "request")
+                    self.assertEqual(notice, head + " — " + nominative + ".")
+                guest, = await self.apply(["Наградили финалистку — Валентину Белову."], turn, "request")
+                self.assertEqual(guest, "Наградили финалистку — " + accusative + ".")
+
     @classmethod
     def setUpClass(cls):
         cls.callbacks = configured_callbacks()
@@ -648,6 +684,26 @@ class DialogCacheContracts(unittest.IsolatedAsyncioTestCase):
 
 
 class DialogTransport(unittest.IsolatedAsyncioTestCase):
+    async def test_input_deadline_cancels_waiting_policy_before_inference(self):
+        from fastapi import HTTPException
+        from litellm.proxy.utils import unified_guardrail
+
+        cancelled = asyncio.Event()
+
+        async def stalled(*args):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        guard = configured_callbacks()[0]
+        with patch.dict(os.environ, {"PII_INPUT_TIMEOUT_SECONDS": "0.05"}), \
+                patch.object(unified_guardrail, "async_pre_call_hook", stalled):
+            with self.assertRaises(HTTPException) as error:
+                await asyncio.wait_for(guard.async_pre_call_hook(None, None, {}, "acompletion"), 5)
+        self.assertEqual(error.exception.status_code, 504)
+        self.assertTrue(cancelled.is_set())
+
     async def test_service_errors_reach_client_without_echoing_input(self):
         from aiohttp import web
         from fastapi import HTTPException
@@ -780,6 +836,23 @@ async def check_live_service(url):
             if callback.should_run_guardrail(data=data, event_type=GuardrailEventHooks.post_call):
                 inputs = await callback.apply_guardrail(inputs, data, "response")
         assert inputs["texts"] == [source]
+        # A feminine nominative can also be the genitive of a masculine full name.
+        source = "Здравствуйте! Я Сергей Белов, со мной жена - Валентина Белова. Представьте нас гостям."
+        data = {"model": "echo"}
+        inputs = {"texts": [source]}
+        for callback in callbacks:
+            if callback.should_run_guardrail(data=data, event_type=GuardrailEventHooks.pre_call):
+                inputs = await callback.apply_guardrail(inputs, data, "request")
+        masked, = inputs["texts"]
+        pair = re.fullmatch(r"Здравствуйте! Я (.+?), со мной жена - (.+?)\. Представьте нас гостям\.", masked)
+        assert pair and pair[1] != pair[2], masked
+        assert all(re.fullmatch(r"[А-ЯЁ][а-яё]+ [А-ЯЁ][а-яё]+", name) for name in pair.groups()), masked
+        assert all(original not in masked for original in ("Сергей", "Валентина", "Белов"))
+        inputs = {"texts": [f"Гости: {pair[2]} и {pair[1]}."]}
+        for callback in callbacks:
+            if callback.should_run_guardrail(data=data, event_type=GuardrailEventHooks.post_call):
+                inputs = await callback.apply_guardrail(inputs, data, "response")
+        assert inputs["texts"] == ["Гости: Валентина Белова и Сергей Белов."]
     finally:
         for callback in callbacks:
             await callback._close_http_session()

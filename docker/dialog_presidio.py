@@ -1,4 +1,5 @@
 """Reuse completed PII checks while binding numbered labels to the current request."""
+import asyncio
 import hashlib
 import io
 import json
@@ -9,6 +10,7 @@ import sys
 import time
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 
 import aiohttp
 from attr import evolve
@@ -16,7 +18,7 @@ from fastapi import HTTPException
 
 from dialog_tasks import WIRE_HEADER, decode_task, render_task
 from dialog_cache import process_cache
-from dialog_names import NameBook, UnparsedLabel, bank_words, known_spans, replacements, scope_seed
+from dialog_names import NameBook, UnparsedLabel, local_governor, bank_words, contains_bound_marker, known_spans, replacements, scope_seed
 from litellm.types.utils import Delta, ModelResponse, ModelResponseStream
 from litellm.exceptions import GuardrailRaisedException
 from litellm.proxy.guardrails.guardrail_hooks.presidio import (
@@ -27,6 +29,54 @@ from litellm.proxy.guardrails.guardrail_hooks.presidio import (
 
 
 _recording = ContextVar("presidio_recording", default=None)
+
+
+@dataclass
+class _InputWork:
+    remaining: int
+    arguments: list = field(default_factory=list)
+
+
+_input_work = ContextVar("pii_input_work", default=None)
+_OTHER_TEXT_CALLS = frozenset({
+    "text_completion", "atext_completion", "responses", "aresponses", "anthropic_messages",
+    "embedding", "aembedding", "moderation", "amoderation", "generate_content", "agenerate_content",
+})
+_MARKER_HINT = ("Если упоминаешь данные, заменённые меткой в угловых скобках, "
+                "скопируй метку целиком со скобками, сохрани её буквы, цифры и знаки.")
+
+
+def _with_marker_hint(messages):
+    first = messages[0]
+    if first.get("role") in ("system", "developer"):
+        content = first.get("content")
+        if isinstance(content, str):
+            if content.endswith(_MARKER_HINT):
+                return messages
+            return [dict(first, content=content + "\n\n" + _MARKER_HINT), *messages[1:]]
+        if isinstance(content, list):
+            part = {"type": "text", "text": _MARKER_HINT}
+            if part in content:
+                return messages
+            return [dict(first, content=[*content, part]), *messages[1:]]
+    return [{"role": "system", "content": _MARKER_HINT}, *messages]
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate tool argument key")
+    return fields
+
+
+def _same_argument_shape(before, after):
+    if type(before) is not type(after):
+        return False
+    if isinstance(before, dict):
+        return before.keys() == after.keys() and all(_same_argument_shape(v, after[k]) for k, v in before.items())
+    if isinstance(before, list):
+        return len(before) == len(after) and all(_same_argument_shape(a, b) for a, b in zip(before, after))
+    return isinstance(before, str) or before == after
 
 
 def _next_parent(parent, role, revision):
@@ -165,16 +215,19 @@ class _NumberedTokens(dict):
             for label, original in self.items()
         }
         self.next_number = len(self) + 1
+        self.has_technical_marker = False
         self.names = NameBook(seed, registry_path) if os.getenv("PII_NAME_PSEUDONYMS", "1") != "0" else None
 
     def __bool__(self):
         return len(self) > 0 or bool(self.names and self.names.reverse)
 
-    def label_for(self, kind, value, hint=None):
+    def label_for(self, kind, value, hint=None, governor=None):
         if kind == "NAME" and self.names is not None:
-            alias = self.names.mask(value, hint)
+            alias = self.names.mask(value, hint, governor)
             if alias is not None:
+                self.has_technical_marker |= "<" in alias
                 return alias
+        self.has_technical_marker = True
         key = (kind, value)
         label = self.by_value.get(key)
         if label is None:
@@ -380,6 +433,12 @@ class _PresidioConnection:
 
 
 class DialogPresidio(OPTIONAL_PresidioPIIMasking):
+    def __init__(self, *args, pii_unsupported_call_types="block", **kwargs):
+        if pii_unsupported_call_types not in ("block", "allow"):
+            raise ValueError("pii_unsupported_call_types must be 'block' or 'allow'")
+        self.pii_unsupported_call_types = pii_unsupported_call_types
+        super().__init__(*args, **kwargs)
+
     @property
     def use_native_lifecycle_hooks(self):
         # A custom Presidio integration is registered as one input/output callback.
@@ -388,8 +447,69 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
 
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         from litellm.proxy.utils import unified_guardrail
+        if call_type in _OTHER_TEXT_CALLS:
+            if self.pii_unsupported_call_types == "allow":
+                return data
+            raise HTTPException(400, "PII gateway supports Chat Completions for text inference")
         data["guardrail_to_apply"] = self
-        return await unified_guardrail.async_pre_call_hook(user_api_key_dict, cache, data, call_type)
+        work = _InputWork(int(os.getenv("PII_MAX_NEW_CHARS", "2000000")))
+        context = _input_work.set(work)
+        try:
+            async with asyncio.timeout(float(os.getenv("PII_INPUT_TIMEOUT_SECONDS", "120"))):
+                if call_type in ("completion", "acompletion"):
+                    work.arguments = self._tool_arguments(data.get("messages") or ())
+                result = await unified_guardrail.async_pre_call_hook(user_api_key_dict, cache, data, call_type)
+                if work.arguments and isinstance(result, dict):
+                    # The stock translator may skip a legacy function-only message.
+                    await self._dialog_with_arguments({"texts": []}, result, work.arguments, None)
+        except TimeoutError:
+            raise HTTPException(504, "PII input processing timed out") from None
+        finally:
+            _input_work.reset(context)
+        if isinstance(result, dict) and call_type in ("completion", "acompletion") and result.get("messages"):
+            tokens = (result.get("metadata") or {}).get("pii_tokens")
+            if isinstance(tokens, _NumberedTokens) and tokens.has_technical_marker:
+                result["messages"] = _with_marker_hint(result["messages"])
+        return result
+
+    def _tool_arguments(self, messages):
+        pending = []
+        for message in messages:
+            for fn in [message.get("function_call"), *(
+                    call.get("function") for call in message.get("tool_calls") or ())]:
+                if not fn or "arguments" not in fn:
+                    continue
+                try:
+                    raw = fn["arguments"]
+                    if not isinstance(raw, str):
+                        raise ValueError
+                    if self.presidio_analyze_chunk_size_bytes and len(raw) > self.presidio_analyze_chunk_size_bytes:
+                        raise HTTPException(413, "Tool arguments exceed the PII transport limit")
+                    arguments = json.loads(raw, object_pairs_hook=_unique_fields)
+                    if not isinstance(arguments, dict):
+                        raise ValueError
+                    # Check decoded Unicode and field labels together.
+                    pending.append((fn, json.dumps(arguments, ensure_ascii=False, allow_nan=False)))
+                except (ValueError, TypeError, RecursionError):
+                    raise HTTPException(400, "Invalid JSON object in tool arguments") from None
+        return pending
+
+    async def _dialog_with_arguments(self, inputs, data, pending, logging_obj):
+        texts = inputs.get("texts", [])
+        count = len(texts)
+        together = dict(inputs, texts=[*texts, *(raw for _, raw in pending)])
+        protected = await self._dialog_input(together, data, logging_obj)
+        for (fn, raw), value in zip(pending, protected["texts"][count:], strict=True):
+            if value != raw:
+                try:
+                    if not _same_argument_shape(json.loads(raw), json.loads(value, object_pairs_hook=_unique_fields)):
+                        raise ValueError
+                except (ValueError, RecursionError):
+                    raise HTTPException(400, "Cannot safely mask structured tool arguments") from None
+            fn["arguments"] = value
+        pending.clear()
+        inputs["texts"] = protected["texts"][:count]
+        return inputs
 
     async def async_moderation_hook(self, data, user_api_key_dict, call_type):
         from litellm.proxy.utils import unified_guardrail
@@ -401,9 +521,14 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
         async with super()._get_session_iterator() as session:
             yield _PresidioConnection(session)
 
-    async def check_pii(self, *args, **kwargs):
+    async def check_pii(self, text, *args, **kwargs):
+        work = _input_work.get()
+        if work is not None:
+            work.remaining -= len(text)
+            if work.remaining < 0:
+                raise HTTPException(413, "PII input exceeds the per-request analysis budget")
         try:
-            return await super().check_pii(*args, **kwargs)
+            return await super().check_pii(text, *args, **kwargs)
         except Exception as exc:
             # Presidio wraps transport failures; keep remote diagnostics out of chat.
             cause = exc
@@ -565,6 +690,9 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
                 if len(texts) != 1:
                     raise ValueError("Expected a single structured WebUI task")
                 return await self._task_input(inputs, request_data, logging_obj)
+            work = _input_work.get()
+            if work and work.arguments:
+                return await self._dialog_with_arguments(inputs, request_data, work.arguments, logging_obj)
             return await self._dialog_input(inputs, request_data, logging_obj)
         return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
 
@@ -592,6 +720,9 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
         tokens = context["metadata"].get("pii_tokens")
         if tokens is not None:
             tokens.reply_parent = None
+            if tokens.has_technical_marker:
+                # The task template may drop the only message containing a bound marker.
+                tokens.has_technical_marker = contains_bound_marker(inputs["texts"][0], tokens)
             data.setdefault("metadata", {})["pii_tokens"] = tokens
         return inputs
 
@@ -774,7 +905,8 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
             tokens = self._tokens(data)
             for kind, start, stop, expected, _ in entry.bindings:
                 hint = expected if hasattr(expected, "mention") else None
-                if tokens.label_for(kind, text[start:stop], hint) != expected:
+                context = local_governor(text, start) if kind == "NAME" and " " in text[start:stop] else None
+                if tokens.label_for(kind, text[start:stop], hint, context) != expected:
                     break
             else:
                 for kind, _, _, _, count in entry.bindings:
@@ -791,12 +923,13 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
         if tokens.names and len(spans) > 1:
             for kind, start, stop in spans:
                 if kind == "NAME" and " " in text[start:stop]:
-                    tokens.names.mask(text[start:stop])
+                    tokens.names.mask(text[start:stop], governor=local_governor(text, start))
         parts = []
         end = 0
         for kind, start, stop in spans:
             value = text[start:stop]
-            label = tokens.label_for(kind, value)
+            context = local_governor(text, start) if kind == "NAME" and " " in value else None
+            label = tokens.label_for(kind, value, governor=context)
             if bindings is not None:
                 _add_binding(bindings, label, kind, start, stop)
             parts.extend((text[end:start], label))

@@ -16,6 +16,7 @@ guardrails:
       guardrail: dialog_presidio.DialogPresidio
       mode: "pre_call"
       default_on: true
+      pii_unsupported_call_types: block  # allow передаёт неподдерживаемые текстовые запросы без проверки ПД
 
       # Адреса Presidio REST API — наш pii-service реализует этот интерфейс
       presidio_analyzer_api_base: "http://pii-service:5001"

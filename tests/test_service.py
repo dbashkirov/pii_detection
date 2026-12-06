@@ -1,3 +1,6 @@
+import json
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -40,6 +43,23 @@ def test_text_without_pii_passes_through(client):
     assert response.json() == {"text": text, "items": []}
 
 
+def test_python_detector_bounds_inference_and_preserves_global_offsets(client, monkeypatch):
+    from docker.pii_service import main
+    detector = main._detector
+    lengths = []
+    original = detector._analyzer.analyze
+    def measured(**kwargs):
+        lengths.append(len(kwargs["text"]))
+        return original(**kwargs)
+    monkeypatch.setattr(detector._analyzer, "analyze", measured)
+    prefix = "Отчёт принят. " * 1200
+    text = prefix + "Адрес для связи: test@example.org."
+    hits = detector.analyze(text)
+    assert len(lengths) >= 2 and max(lengths) <= 12000 + 2 * 1024
+    assert [(r.start, r.end) for r in hits if r.entity_type == "EMAIL"] == [
+        (text.index("test@example"), len(text)-1)]
+
+
 def test_uri_password_keeps_token_policy_next_to_real_email(client):
     text = "postgresql://billing:P4ss+word@db.example/app contact: user@example.org"
     response = client.post("/analyze", json={"text": text, "entities": ["TOKEN", "EMAIL"]})
@@ -47,6 +67,22 @@ def test_uri_password_keeps_token_policy_next_to_real_email(client):
     assert sorted((r["entity_type"], text[r["start"]:r["end"]]) for r in response.json()) == [
         ("EMAIL", "user@example.org"), ("TOKEN", "P4ss+word"),
     ]
+
+
+def credential_cases():
+    fixture = Path(__file__).with_name("fixtures") / "credential_http_cases.json"
+    for group, rows in json.loads(fixture.read_text(encoding="utf-8")).items():
+        for kind, text, expected in rows:
+            yield pytest.param(kind, text, expected, id=f"{group}-{kind}-{text[:30]}")
+
+
+@pytest.mark.parametrize(("kind", "text", "expected"), list(credential_cases()))
+def test_credential_spans_after_all_recognizers(client, kind, text, expected):
+    response = client.post("/analyze", json={"text": text})
+    assert response.status_code == 200
+    hits = sorted((r["entity_type"], r["start"], r["end"]) for r in response.json()
+                  if r["entity_type"] in {"TOKEN", "CVC"})
+    assert hits == [(kind, text.index(value), text.index(value) + len(value)) for value in expected]
 
 
 def test_analyzer_reports_each_contact_occurrence_at_its_own_offset(client):
@@ -85,7 +121,9 @@ def test_real_entities_across_windows(client, monkeypatch, surface, kind, phrase
     assert (kind, start, start + len(surface)) in spans
     limits = app.state.processing
     monkeypatch.setattr(limits, "overlap", 64)
-    for split in (start, start + len(surface) // 2, start + len(surface) - 1):
+    splits = (range(start, start + len(surface) + 1) if kind == "NAME"
+              else (start, start + len(surface) // 2, start + len(surface) - 1))
+    for split in splits:
         monkeypatch.setattr(limits, "window", split)
         response = client.post("/analyze", json={"text": text})
         assert response.status_code == 200
@@ -93,17 +131,28 @@ def test_real_entities_across_windows(client, monkeypatch, surface, kind, phrase
         assert len(actual) == len(spans) and set(actual) == spans
         masked = client.post("/anonymize", json={"text": text, "analyzer_results": response.json()})
         assert masked.status_code == 200
-        assert text[start + len(surface):] in masked.json()["text"]
+        assert masked.json()["text"] == text[:start] + f"<{kind}>" + text[start + len(surface):]
 
 
-@pytest.mark.parametrize(("length", "status"), [(126, 200), (127, 200), (128, 413)])
-def test_token_at_unbroken_fragment_limit(client, monkeypatch, length, status):
+@pytest.mark.parametrize("length", [126, 127, 128, 129])
+def test_token_at_unbroken_fragment_limit(client, monkeypatch, length):
     limits = app.state.processing
     monkeypatch.setattr(limits, "window", 128)
     monkeypatch.setattr(limits, "overlap", 32)
     token = "eyJ" + "A" * (length - len("eyJ.eyJbbb.ccc")) + ".eyJbbb.ccc"
     text = "До " + token + ", конец"
     response = client.post("/anonymize", json={"text": text})
-    assert response.status_code == status
-    if status == 200:
-        assert response.json()["text"] == "До <TOKEN>, конец"
+    assert response.status_code == 200
+    assert response.json()["text"] == "До <TOKEN>, конец"
+
+
+def test_sdk_and_http_find_email_in_long_text_without_spaces(client):
+    from docker.pii_service import main
+    prefix = "x;" * 5998
+    email = "mail@example.org"
+    text = prefix + email + ";y" * 9000
+    expected = [(11996, 12012)]
+    response = client.post("/analyze", json={"text": text})
+    assert response.status_code == 200
+    assert [(r["start"], r["end"]) for r in response.json() if r["entity_type"] == "EMAIL"] == expected
+    assert [(r.start, r.end) for r in main._detector.analyze(text) if r.entity_type == "EMAIL"] == expected

@@ -4,8 +4,9 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
-      - docker/dialog_webui.py
-      - docker/dialog_tasks.py
+      - docker/dialog_*.py
+      - docker/litellm_config.yaml
+      - docker/guardrail.Dockerfile
       - docker/webui.Dockerfile
       - docker/docker-compose.yml
       - docker/tests/webui*
@@ -14,8 +15,9 @@ on:
   push:
     branches: [dev, master]
     paths:
-      - docker/dialog_webui.py
-      - docker/dialog_tasks.py
+      - docker/dialog_*.py
+      - docker/litellm_config.yaml
+      - docker/guardrail.Dockerfile
       - docker/webui.Dockerfile
       - docker/docker-compose.yml
       - docker/tests/webui*

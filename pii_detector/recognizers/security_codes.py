@@ -8,7 +8,7 @@ _PURPOSE = r"(?:подтверждени[ея]|верификации|актив
 _OBJECT = r"(?: (?:для|к|в|от) [а-яё-]+(?: [а-яё-]+)?| (?:аккаунта|номера|операции|оплаты|заявки))?"
 _CHANNEL = r"(?:смс|sms)"
 _OTP = (
-    r"(?:otp|totp|(?:pin|пин)(?:[ -]?(?:code|код))?|passcode|"
+    r"(?:otp|totp|2fa(?:[ -](?:code|код))?|(?:pin|пин)(?:[ -]?(?:code|код))?|passcode|"
     r"(?:verification|one[ -]time|login|authentication|sms) code|"
     r"(?:одноразовый|разовый|проверочный) (?:код|пароль)|"
     rf"код(?:ом)? (?:из {_CHANNEL}|(?:для )?{_PURPOSE}{_OBJECT})|"

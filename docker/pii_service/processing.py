@@ -9,11 +9,13 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
+from pii_detector.windows import OVERLAP, WINDOW, merge_windows, project, windows
+
 
 class Processing:
     def __init__(self):
-        self.window = int(os.getenv("PII_WINDOW_CHARS", 12000))
-        self.overlap = int(os.getenv("PII_OVERLAP_CHARS", 1024))
+        self.window = int(os.getenv("PII_WINDOW_CHARS", WINDOW))
+        self.overlap = int(os.getenv("PII_OVERLAP_CHARS", OVERLAP))
         self.body_limit = int(os.getenv("PII_MAX_BODY_BYTES", 16 << 20))
         self.byte_budget = int(os.getenv("PII_MAX_INFLIGHT_BYTES", 32 << 20))
         active = int(os.getenv("PII_MAX_ACTIVE", 1))
@@ -48,51 +50,18 @@ class Processing:
             else:
                 waiter.cancel()
 
-    def windows(self, text):
-        """Yield (core start, core end, context start, context end) at word boundaries."""
-        core = 0
-        size = len(text)
-        while core < size:
-            end = min(core + self.window, size)
-            while end < size and end > core and not (text[end].isspace() or text[end - 1].isspace()):
-                end -= 1
-            if end == core:
-                raise HTTPException(413, "Unbroken text exceeds the PII window")
-            left = max(0, core - self.overlap)
-            while left > 0 and left < core and not (text[left - 1].isspace() or text[left].isspace()):
-                left += 1
-            right = min(size, end + self.overlap)
-            while right < size and right > end and not (text[right - 1].isspace() or text[right].isspace()):
-                right -= 1
-            yield core, end, left, right
-            core = end
-
     async def analyze(self, request, detector, text, language):
         results = []
-        for core, end, left, right in self.windows(text):
+        for core, end, left, right in windows(text, self.window, self.overlap):
             if await request.is_disconnected():
                 raise HTTPException(499, "Client disconnected")
-            findings = await run_in_threadpool(detector.analyze, text[left:right], language=language)
-            for span in findings:
-                start = left + span.start
-                if start < end and left + span.end > core:
-                    span.start = start
-                    span.end += left
-                    results.append(span)
+            findings = await run_in_threadpool(detector.analyze_window, text[left:right], language=language)
+            results.extend(project(findings, core, end, left))
         if await request.is_disconnected():
             raise HTTPException(499, "Client disconnected")
         if len(text) <= self.window:
-            return results
-        # A mention crossing a seam can be recognized by either window. For
-        # nested findings of the same type keep the complete original range.
-        results.sort(key=lambda r: (r.start, -r.end, -r.score))
-        merged = []
-        furthest_end = {}
-        for span in results:
-            if span.end > furthest_end.get(span.entity_type, -1):
-                merged.append(span)
-                furthest_end[span.entity_type] = span.end
-        return merged
+            return [span for _, span in results]
+        return merge_windows(results)
 
 
 class AdmissionMiddleware:

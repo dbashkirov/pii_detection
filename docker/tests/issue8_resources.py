@@ -79,6 +79,11 @@ def profile(image, size, clients, limit, gateway_image=None):
                          "-v", f"{config_dir}:/contracts:ro", "-e", "PYTHONPATH=/contracts",
                          "--entrypoint", "python", gateway_image, "/contracts/tests/dialog_labels.py",
                          "--live", "http://127.0.0.1:5001/"), flush=True)
+            print(docker("run", "--rm", "--network", "container:" + cid,
+                         "-v", f"{config_dir}:/contracts:ro", "-e", "PII_ACCEPTANCE_ONLY=1",
+                         "-e", "PII_LIVE_ANALYZER=http://127.0.0.1:5001", "--entrypoint", "python",
+                         gateway_image, "/contracts/tests/dialog_cache_gateway.py",
+                         "/contracts/litellm_config.yaml"), flush=True)
         return peak
     except Exception:
         print(docker("inspect", "-f", "{{.State.Status}} oom={{.State.OOMKilled}}", cid), flush=True)

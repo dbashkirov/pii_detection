@@ -141,13 +141,14 @@ async def anonymize(req: AnonymizeRequest, request: Request):
         raise HTTPException(503, detail="Детектор не готов")
 
     processing = request.app.state.processing
+    results = req.analyzer_results
+    if results == []:
+        return AnonymizeResponse(text=req.text, items=[])
     async with processing.slot(request):
-        if req.analyzer_results is None:
+        if results is None:
             results = await processing.analyze(request, _detector, req.text, req.language)
-        else:
-            results = req.analyzer_results
-        if not results:
-            return AnonymizeResponse(text=req.text, items=[])
+            if not results:
+                return AnonymizeResponse(text=req.text, items=[])
         return await run_in_threadpool(_apply_anonymization, req.text, results)
 
 

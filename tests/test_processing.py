@@ -20,7 +20,7 @@ class Probe:
         self.resume = threading.Event()
         self.resume.set()
 
-    def analyze(self, text, language):
+    def analyze_window(self, text, language):
         self.windows.append(text)
         self.entered.set()
         if len(self.windows) == 1 and not self.resume.wait(10):
@@ -73,7 +73,7 @@ def test_full_name_found_by_second_window_replaces_partial_first_finding(service
         pos = window.find(surface)
         return [] if pos < 0 else [RecognizerResult("NAME", pos, pos + len(surface), 0.9)]
 
-    monkeypatch.setattr(probe, "analyze", recognize)
+    monkeypatch.setattr(probe, "analyze_window", recognize)
     response = client.post("/analyze", json={"text": text})
     assert response.status_code == 200
     assert [(r["start"], r["end"]) for r in response.json()] == [(42, 55)]
@@ -93,6 +93,51 @@ def test_first_and_last_character_of_document(service):
             offset = len(padding) if at_end else 0
             assert spans == ([(offset, offset + 13)] if address else [])
             assert all(0 < len(window) <= 80 for window in probe.windows)
+
+
+def test_single_active_request_finishes_its_document_before_next_analysis(service, monkeypatch):
+    from contextlib import asynccontextmanager
+    client, probe = service
+    limits = app.state.processing
+    original = limits.slot
+    queued = threading.Event()
+    @asynccontextmanager
+    async def observed(request):
+        if request.headers.get("x-test") == "short":
+            queued.set()
+        async with original(request):
+            yield
+    monkeypatch.setattr(limits, "slot", observed)
+    probe.resume.clear()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        long = pool.submit(client.post, "/analyze", json={"text": "ab " * 90})
+        try:
+            assert probe.entered.wait(3)
+            short = pool.submit(client.post, "/analyze", json={"text": "short"}, headers={"x-test": "short"})
+            assert queued.wait(3)
+        finally:
+            probe.resume.set()
+        assert short.result().status_code == long.result().status_code == 200
+    assert len(probe.windows) > 2
+    assert probe.windows[-1] == "short"
+
+
+def test_overlapping_views_mask_the_whole_address_but_keep_neighbors(service, monkeypatch):
+    from presidio_anonymizer import AnonymizerEngine
+    client, probe = service
+    limits = app.state.processing
+    limits.window, limits.overlap = 16, 8
+    text = "one two three four five six seven eight"
+    def recognize(chunk, language):
+        segments = [(8, 18)] if chunk.startswith("one") else [(14, 23), (24, 27)]
+        return [RecognizerResult("ADDRESS", chunk.index(text[a:b]), chunk.index(text[a:b]) + b-a, .8)
+                for a, b in segments if text[a:b] in chunk]
+    monkeypatch.setattr(probe, "analyze_window", recognize)
+    monkeypatch.setattr(probe, "_anonymizer", AnonymizerEngine(), raising=False)
+    hits = client.post("/analyze", json={"text": text}).json()
+    assert [(h["start"], h["end"]) for h in hits] == [(8, 23), (24, 27)]
+    masked = client.post("/anonymize", json={"text": text, "analyzer_results": hits}).json()["text"]
+    assert text[8:18] not in masked and masked.endswith(" seven eight")
 
 
 def test_explicit_empty_analysis_is_final(service):
@@ -122,10 +167,17 @@ def test_chunked_upload_size_limit(service):
     assert not probe.windows
 
 
-def test_unbroken_value_is_never_returned_half_masked(service):
-    client, _ = service
-    text = "предисловие " * 3 + "eyJ" + "a" * 60 + ".eyJbbb.ccc, конец"
-    assert client.post("/analyze", json={"text": text}).status_code == 413
+@pytest.mark.parametrize("cut", [1, 6, 12])
+def test_unbroken_text_preserves_email_across_hard_cut(service, cut):
+    client, probe = service
+    email = "a@example.org"
+    prefix = "·" * (96 - cut)
+    text = prefix + email + "·" * 100
+    response = client.post("/analyze", json={"text": text})
+    assert response.status_code == 200
+    assert response.json() == [dict(entity_type="EMAIL", start=len(prefix),
+                                    end=len(prefix) + len(email), score=1.0)]
+    assert max(map(len, probe.windows)) <= 48 + 2 * 16
 
 
 def test_queue_times_out_and_recovers(service):
@@ -191,7 +243,8 @@ def test_disconnect_stops_after_current_window(service):
     assert len(probe.windows) == 1
 
 
-def test_real_socket_disconnect_cancels_active_and_waiting_requests(service):
+@pytest.mark.parametrize("endpoint", ["/analyze", "/anonymize"])
+def test_real_socket_disconnect_cancels_active_and_waiting_requests(service, endpoint):
     import uvicorn
     from uvicorn.protocols.http.h11_impl import H11Protocol
 
@@ -223,7 +276,7 @@ def test_real_socket_disconnect_cancels_active_and_waiting_requests(service):
         try:
             with socket.create_connection(address, timeout=3) as active:
                 def post(stream, body):
-                    headers = ("POST /analyze HTTP/1.1\r\nHost: localhost\r\n"
+                    headers = (f"POST {endpoint} HTTP/1.1\r\nHost: localhost\r\n"
                                f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n")
                     stream.sendall(headers.encode() + body)
                 post(active, json.dumps({"text": "ab " * 90}).encode())

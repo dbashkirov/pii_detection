@@ -62,8 +62,6 @@ services:
       dockerfile: docker/pii_service/Dockerfile
     container_name: pii_service
     restart: unless-stopped
-    environment:
-      - PII_SPACY_MODEL_PATH=alrosait/spacy_ru_core_news_lg_pii
     ports:
       - "5001:5001"
     healthcheck:
@@ -104,6 +102,8 @@ services:
       - PII_DIALOG_CACHE_TTL_SECONDS=${PII_DIALOG_CACHE_TTL_SECONDS:-900}
       - PII_NAME_REGISTRY=/var/lib/pii-names/store/assignments-v1.sqlite
       - PII_NAME_PSEUDONYMS=${PII_NAME_PSEUDONYMS:-1}
+      - PII_MAX_NEW_CHARS=${PII_MAX_NEW_CHARS:-2000000}
+      - PII_INPUT_TIMEOUT_SECONDS=${PII_INPUT_TIMEOUT_SECONDS:-120}
       - PII_TRUSTED_SYSTEM_PROMPT=${PII_TRUSTED_SYSTEM_PROMPT:-}
       - UI_USERNAME=${UI_USERNAME:-admin}
       - UI_PASSWORD=${UI_PASSWORD:-${LITELLM_MASTER_KEY}}

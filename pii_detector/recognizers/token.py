@@ -44,6 +44,7 @@ _CREDENTIAL_WORD = re.compile(
     r"\b(?:токен\w*|ключ(?:а|ом|и)?|парол[ья]\w*|секрет\w*|подтверждени[ея]|"
     r"верификации|восстановления|token|key|secret|password|credentials|bearer)\b", re.I)
 _IDENTIFIER = re.compile(r"[a-z]+(?:[./_-][a-z]+)+|[A-Z]+(?:_[A-Z]+)+")
+_CAMEL_WORDS = re.compile(r"(?:[a-z]+\.)*[A-Za-z][a-z]+(?:[A-Z][a-z]{2,}){2,}(?:\.[A-Za-z]+)*")
 _HASH_LENGTHS = {32, 40, 56, 64, 96, 128}
 _HEX_RE = re.compile(r'[0-9a-fA-F]+')
 _HASH_LABEL = (
@@ -113,6 +114,10 @@ class TokenRecognizer(EntityRecognizer):
                 continue
             clause = re.split(r"[.!?;\n]", before)[-1]
             context = labelled or bool(_CREDENTIAL_WORD.search(clause))
+            if not context and (_CAMEL_WORDS.fullmatch(candidate)
+                                or ("." in candidate and all(part.isalpha() for part in candidate.split("."))
+                                    and re.search(r"[a-z][A-Z][a-z]", candidate))):
+                continue
             entropy, length = _CTX if context else _NO_CTX
             if len(candidate) < length or _entropy(candidate) < entropy:
                 continue

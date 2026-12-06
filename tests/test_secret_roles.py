@@ -34,6 +34,18 @@ def test_token_value(text, expected):
 
 
 @pytest.mark.parametrize(("text", "expected"), [
+    ("2FA: 183245. Ticket 506234.", ["183245"]),
+    ("2FA rollout scheduled for 2026", []),
+    ("from inventory.CustomerBillingConfigurationProvider import read", []),
+    ("set monthlyRevenueRecognitionPipelineConfiguration", []),
+    ("token: monthlyRevenueRecognitionPipelineConfiguration", ["monthlyRevenueRecognitionPipelineConfiguration"]),
+])
+def test_credential_label_and_unlabelled_identifiers(text, expected):
+    hits = TokenRecognizer().analyze(text, ["TOKEN"])
+    assert [text[r.start:r.end] for r in hits] == expected
+
+
+@pytest.mark.parametrize(("text", "expected"), [
     ("Оборот компании за 2025 год вырос на 12%.", []),
     ("Три цифры после запятой: 0,125.", []),
     ("Security code on the front of your card is 0317.", ["0317"]),
