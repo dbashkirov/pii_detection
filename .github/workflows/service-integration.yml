@@ -1,0 +1,29 @@
+name: Live PII service
+
+on:
+  pull_request:
+  push:
+    branches: [dev, master]
+  schedule:
+    - cron: '21 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  service:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build the detector and LiteLLM
+        run: |
+          docker build -f docker/pii_service/Dockerfile -t pii-service:integration .
+          docker build -f docker/guardrail.Dockerfile -t pii-gateway:integration docker
+      - name: Verify real name and contact round trips under a memory limit
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        run: python3 docker/tests/issue8_resources.py pii-service:integration --single 50000 --gateway-image pii-gateway:integration
+      - name: Measure memory growth and concurrent million-character documents
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: python3 docker/tests/issue8_resources.py pii-service:integration --gateway-image pii-gateway:integration

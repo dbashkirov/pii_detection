@@ -17,6 +17,7 @@ from pii_detector.recognizers.detectors import (
     EmailRecognizer, PhoneRecognizer, BankCardRecognizer, CvcRecognizer,
 )
 from pii_detector.recognizers.token import TokenRecognizer
+from pii_detector.windows import WINDOW, merge_windows, project, windows
 
 
 class HybridPIIDetector:
@@ -164,6 +165,18 @@ class HybridPIIDetector:
         return filtered
 
     def analyze(self, text: str, language: str = "en") -> List[RecognizerResult]:
+        if len(text) <= WINDOW:
+            return self.analyze_window(text, language)
+        results = []
+        for core, end, left, right in windows(text):
+            results.extend(project(self.analyze_window(text[left:right], language), core, end, left))
+        return merge_windows(results)
+
+    def analyze_window(self, text: str, language: str = "en") -> List[RecognizerResult]:
+        """Analyze a single window, including any context supplied by the caller."""
+        # Presidio registers the Russian model and its recognizers under the legacy key "en".
+        if language == "ru":
+            language = "en"
         raw = self._analyzer.analyze(
             text=text,
             entities=ALL_ENTITIES,

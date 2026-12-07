@@ -1,7 +1,8 @@
 model_list:
-  - model_name: "gemma3:4b"
+  - model_name: "gemma4:e4b"
     litellm_params:
-      model: "ollama_chat/gemma3:4b"
+      model: "ollama_chat/gemma4:e4b-it-q4_K_M"
+      reasoning_effort: "none"
       api_base: http://ollama:11434
 
   - model_name: "gemma3:1b"
@@ -12,25 +13,23 @@ model_list:
 guardrails:
   - guardrail_name: "pii-filter"
     litellm_params:
-      guardrail: presidio
+      guardrail: dialog_presidio.DialogPresidio
       mode: "pre_call"
       default_on: true
+      pii_unsupported_call_types: block  # allow передаёт неподдерживаемые текстовые запросы без проверки ПД
 
       # Адреса Presidio REST API — наш pii-service реализует этот интерфейс
       presidio_analyzer_api_base: "http://pii-service:5001"
       presidio_anonymizer_api_base: "http://pii-service:5001"
 
       presidio_language: "en"
-
-      # Применять только к входящим запросам (не к ответам LLM).
-      # Без этого LiteLLM создаёт дополнительный post_call callback apply_to_output,
-      # который перемаскирует ответ после deanonymization и ломает обратную подстановку.
-      presidio_filter_scope: "input"
+      # Send each admitted text intact. The PII service owns the NLP windows.
+      presidio_analyze_chunk_size_bytes: 16777216
 
       # ── Политика фильтрации ───────────────────────────────────────────────
       # Задаётся один раз до запуска. Допустимые значения для каждой сущности:
-      #   "MASK" — ПД заменяются на <ENTITY_TYPE> до отправки в LLM;
-      #              LLM видит <NAME_1>, пользователь получает исходное имя обратно
+      #   "MASK" — для распознанных русских ФИО используются склоняемые псевдонимы.
+      #              Для неопределённых имён и других типов используются нумерованные метки.
       #   "BLOCK" — запрос отклоняется (HTTP 400) при обнаружении ПД.
       #
       #   Чтобы сменить режим: изменить значения ниже, затем

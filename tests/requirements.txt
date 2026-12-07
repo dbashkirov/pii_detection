@@ -1,0 +1,5 @@
+-r ../docker/pii_service/requirements.txt
+httpx==0.29.0
+pyarrow==26.0.1
+pymorphy3-dicts-ru==2.4.417150.4580142
+pytest==9.2.0

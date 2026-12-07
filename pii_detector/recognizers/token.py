@@ -6,6 +6,8 @@ from typing import List, Optional
 from presidio_analyzer import EntityRecognizer, RecognizerResult
 from presidio_analyzer.nlp_engine import NlpArtifacts
 
+from .security_codes import numeric_values
+
 
 # ── Энтропия ──────────────────────────────────────────────────────────────────
 
@@ -14,40 +16,6 @@ def _entropy(s: str) -> float:
         return 0.0
     n = len(s)
     return -sum((c / n) * math.log2(c / n) for c in Counter(s).values())
-
-
-# ── Контекст ──────────────────────────────────────────────────────────────────
-
-_TOKEN_MARKERS = [
-    'токен', 'ключ', 'пароль', 'секрет', 'подтвержд', 'активац', 'авторизац',
-    'token', 'key', 'secret', 'api', 'bearer', 'access',
-    'refresh', 'authorization', 'credentials', 'auth', 'confirm',
-    'password', 'passphrase',
-]
-_STRONG_MARKERS = [
-    'токен:', 'ключ:', 'token:', 'secret:', 'api_key:', 'bearer ', 'api key:', 'api token:',
-]
-_OTP_MARKERS = ['код', 'code', 'подтвержд', 'confirm', 'активац', 'otp', 'пин', 'pin']
-_ANTI_OTP = ['паспорт', 'серия', 'номер карты', 'карта', 'руб', '₽', 'списали', 'платёж']
-
-
-def _ctx(text: str, start: int, end: int, window: int = 60) -> str:
-    return text[max(0, start - window):min(len(text), end + window)].lower()
-
-
-def _has_token_ctx(text: str, start: int, end: int) -> bool:
-    c = _ctx(text, start, end)
-    return any(m in c for m in _TOKEN_MARKERS)
-
-
-def _has_strong_ctx(text: str, start: int, end: int) -> bool:
-    c = _ctx(text, start, end)
-    return any(m in c for m in _STRONG_MARKERS)
-
-
-def _has_otp_ctx(text: str, start: int, end: int) -> bool:
-    c = _ctx(text, start, end, window=40)
-    return any(m in c for m in _OTP_MARKERS) and not any(m in c for m in _ANTI_OTP)
 
 
 # ── Type 1: специфические форматы ─────────────────────────────────────────────
@@ -62,19 +30,40 @@ _SPECIFIC: list[tuple[re.Pattern, float]] = [
     (re.compile(r'\bAKIA[0-9A-Z]{16}\b'), 0.95),  # AWS
     (re.compile(r'\bhf_[A-Za-z0-9]{20,}\b'), 0.95),  # HuggingFace
     (re.compile(r'\b\d{8,10}:[A-Za-z0-9_-]{35}\b'), 0.95),  # Telegram
-    (re.compile(r'\b[A-Za-z][A-Za-z0-9]{1,19}[-_][A-Za-z0-9]{16,}\b'), 0.85),  # universal prefixed
 ]
 
-# ── Type 2: высокоэнтропийные Latin-строки ────────────────────────────────────
-# Включает: Latin + digits + base64-padding (+/=) + разделители (-_) + точки (dot-sep токены)
-_CAND_RE = re.compile(r'[A-Za-z0-9+/=_\-]+(?:\.[A-Za-z0-9+/=_\-]+)*')
+# Candidate separators may be part of a token. Equals is padding only at the end.
+_CAND_RE = re.compile(r"[A-Za-z0-9+/_-]+(?:\.[A-Za-z0-9+/_-]+)*={0,2}")
+_FIELD = r"(?:api(?:[ _-]?(?:key|token|ключ))?|ключ(?: api)?|токен|token|secret|password|passphrase|пароль)"
+_VALUE_LABEL = re.compile(rf"""\b(?:{_FIELD}["']?[ \t]*[:=]|bearer\b)[ \t]*["']?\Z""", re.I)
+_QUOTED = re.compile(rf"""\b(?P<field>{_FIELD})["']?[ \t]*[:=][ \t]*(?:"((?:\\[^\r\n]|[^"\\\r\n])+)"|'((?:\\[^\r\n]|[^'\\\r\n])+)')""", re.I)
+URI_PASSWORD = re.compile(r"""(?<=[a-z0-9+.%-])://[^\s/@:?#]+:([^\s/@?#]+)@(?=[\w\[])""", re.I)
+_REFERENCE = re.compile(r"\$(?:\{[^}]+\}|[A-Za-z_]\w*)\Z")
+# Entropy can support an opaque value in natural language even without a formal assignment.
+_CREDENTIAL_WORD = re.compile(
+    r"\b(?:токен\w*|ключ(?:а|ом|и)?|парол[ья]\w*|секрет\w*|подтверждени[ея]|"
+    r"верификации|восстановления|token|key|secret|password|credentials|bearer)\b", re.I)
+_IDENTIFIER = re.compile(r"[a-z]+(?:[./_-][a-z]+)+|[A-Z]+(?:_[A-Z]+)+")
+_CAMEL_WORDS = re.compile(r"(?:[a-z]+\.)*[A-Za-z][a-z]+(?:[A-Z][a-z]{2,}){2,}(?:\.[A-Za-z]+)*")
+_HASH_LENGTHS = {32, 40, 56, 64, 96, 128}
+_HEX_RE = re.compile(r'[0-9a-fA-F]+')
+_HASH_LABEL = (
+    r'(?:md5|sha(?:1|224|256|384|512)|digest|checksum|commit|hash|'
+    r'коммит(?:а|у|ом|е)?|х[эе]ш(?:а|у|ем|е)?)'
+    r'(?:[ \t]+(?:образа|файла|коммита))?'
+)
+_HASH_BEFORE = re.compile(rf'\b{_HASH_LABEL}[ \t]*:?[ \t]*\Z', re.IGNORECASE)
+_HASH_AFTER = re.compile(rf'[ \t]*\([ \t]*{_HASH_LABEL}[ \t]*\)', re.IGNORECASE)
+
+
+def _is_labelled_hash(text: str, start: int, end: int) -> bool:
+    if end - start not in _HASH_LENGTHS or not _HEX_RE.fullmatch(text, start, end):
+        return False
+    return bool(_HASH_BEFORE.search(text, max(0, start - 40), start)
+                or _HASH_AFTER.match(text, end))
 
 _NO_CTX = (3.5, 32)  # (min_entropy, min_len) без контекста
 _CTX = (3.3, 16)  # с контекстом
-
-# ── Type 3: OTP ───────────────────────────────────────────────────────────────
-_OTP_RE = re.compile(r'\b\d{4,8}\b')
-
 
 class TokenRecognizer(EntityRecognizer):
     def __init__(self):
@@ -89,44 +78,63 @@ class TokenRecognizer(EntityRecognizer):
             entities: List[str],
             nlp_artifacts: Optional[NlpArtifacts] = None,
     ) -> List[RecognizerResult]:
-        results: List[RecognizerResult] = []
-        seen: set[tuple[int, int]] = set()
+        scores = {}
 
-        # Type 1: специфические форматы
-        for pattern, base_score in _SPECIFIC:
-            for m in pattern.finditer(text):
-                span = (m.start(), m.end())
-                if span in seen:
+        def add(span, score):
+            scores[span] = max(score, scores.get(span, 0))
+
+        for pattern, score in _SPECIFIC:
+            for match in pattern.finditer(text):
+                add(match.span(), score)
+
+        for match in URI_PASSWORD.finditer(text):
+            if not _REFERENCE.fullmatch(match[1]):
+                add(match.span(1), 0.90)
+        for match in _QUOTED.finditer(text):
+            value = match[match.lastindex]
+            # Bare "api" is also commonly a version or endpoint setting.
+            if match["field"].lower() == "api":
+                if len(value) < _CTX[1] or _entropy(value) < _CTX[0]:
                     continue
-                score = base_score
-                if _has_strong_ctx(text, m.start(), m.end()):
-                    score = min(0.97, score + 0.05)
-                elif _has_token_ctx(text, m.start(), m.end()):
-                    score = min(0.95, score + 0.02)
-                seen.add(span)
-                results.append(RecognizerResult("TOKEN", m.start(), m.end(), score))
+            if not _REFERENCE.fullmatch(value):
+                add(match.span(match.lastindex), 0.90)
 
-        # Type 2: высокоэнтропийные Latin-строки
-        for m in _CAND_RE.finditer(text):
-            span = (m.start(), m.end())
-            if span in seen:
+        for match in _CAND_RE.finditer(text):
+            start, end = match.span()
+            candidate = match[0]
+            if len(candidate) < _CTX[1]:
                 continue
-            candidate = m.group()
-            has_ctx = _has_token_ctx(text, m.start(), m.end())
-            min_ent, min_len = _CTX if has_ctx else _NO_CTX
-            if len(candidate) < min_len or _entropy(candidate) < min_ent:
+            before = text[max(0, start - 65):start]
+            labelled = bool(_VALUE_LABEL.search(before))
+            if not labelled and _IDENTIFIER.fullmatch(candidate):
                 continue
-            score = 0.90 if _has_strong_ctx(text, m.start(), m.end()) else 0.75 if has_ctx else 0.65
-            seen.add(span)
-            results.append(RecognizerResult("TOKEN", m.start(), m.end(), score))
+            if before.endswith(("${", "$")) and _REFERENCE.fullmatch(
+                text[start - 2:end + 1] if before.endswith("${") else text[start - 1:end]
+            ):
+                continue
+            clause = re.split(r"[.!?;\n]", before)[-1]
+            context = labelled or bool(_CREDENTIAL_WORD.search(clause))
+            if not context and (_CAMEL_WORDS.fullmatch(candidate)
+                                or ("." in candidate and all(part.isalpha() for part in candidate.split("."))
+                                    and re.search(r"[a-z][A-Z][a-z]", candidate))):
+                continue
+            entropy, length = _CTX if context else _NO_CTX
+            if len(candidate) < length or _entropy(candidate) < entropy:
+                continue
+            if _is_labelled_hash(text, start, end) and not labelled:
+                # A digest algorithm may qualify the explicitly named signing secret.
+                if not re.search(r"\b(?:секрет|secret|key|ключ)\b[^.!?;\n:]{0,40}\Z", before.rstrip(": "), re.I):
+                    continue
+            add((start, end), 0.90 if labelled else 0.75 if context else 0.65)
 
-        # Type 3: OTP — только при строгом контексте
-        for m in _OTP_RE.finditer(text):
-            span = (m.start(), m.end())
-            if span in seen:
-                continue
-            if _has_otp_ctx(text, m.start(), m.end()):
-                seen.add(span)
-                results.append(RecognizerResult("TOKEN", m.start(), m.end(), 0.80))
+        for span in numeric_values(text, "TOKEN"):
+            add(span, 0.80)
 
+        # A quoted value or URI password may itself contain a shorter generic candidate.
+        results = []
+        last_end = 0
+        for start, end in sorted(scores, key=lambda span: (span[0], -span[1])):
+            if start >= last_end:
+                results.append(RecognizerResult("TOKEN", start, end, scores[start, end]))
+                last_end = end
         return results

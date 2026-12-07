@@ -6,6 +6,8 @@ from presidio_analyzer import Pattern, PatternRecognizer, EntityRecognizer, Reco
 from presidio_analyzer.nlp_engine import NlpArtifacts
 from rapidfuzz.distance import Levenshtein as _Lev
 
+from .security_codes import numeric_values
+from .token import URI_PASSWORD
 from pii_detector.validators import (
     validate_inn, validate_snils, validate_ogrn, validate_ogrnip, validate_luhn,
 )
@@ -236,6 +238,16 @@ class EmailRecognizer(PatternRecognizer):
             ],
         )
 
+    def analyze(self, text: str, entities: List[str], nlp_artifacts: Optional[NlpArtifacts] = None,
+                regex_flags: Optional[int] = None) -> List[RecognizerResult]:
+        hits = super().analyze(text, entities, nlp_artifacts, regex_flags)
+        if not hits or "://" not in text:
+            return hits
+        # The @ that terminates userinfo belongs to the URI, even when the
+        # password and host together have the lexical shape of an email.
+        delimiters = {match.end(1) for match in URI_PASSWORD.finditer(text)}
+        return [r for r in hits if text.find("@", r.start, r.end) not in delimiters]
+
 
 class PhoneRecognizer(EntityRecognizer):
     _KEYWORDS = {"телефон", "тел", "мобильн", "сотов", "звонок", "звонк", "позвон"}
@@ -326,50 +338,14 @@ class BankCardRecognizer(PatternRecognizer):
         return out
 
 
-_CVC_CONTEXT_WORDS = {
-    # латиница
-    "cvc", "cvv", "cvс", "cvc2", "cvv2", "cvv/cvc", "cvc/cvv",
-    "security code", "card verification",
-    # кириллица
-    "цвц", "цвс", "квв", "квс", "свс", "свц",
-    # явные метки
-    "код карты", "секретный код", "код безопасност",
-    # обратная сторона карты
-    "обратной сторон", "обратная сторон", "оборот", "сзади карт",
-    "с обратной", "на обороте", "на обратной",
-    # описательные фразы
-    "три цифр", "трёх цифр", "трехзначн", "трёхзначн",
-    "код подтвержден", "код верификац",
-    "цифры карт", "цифр карт",
-}
-_CVC_WINDOW = 60
-
-
-class CvcRecognizer(PatternRecognizer):
-    _CLOSE = _CVC_WINDOW // 2
-    _FAR = _CVC_WINDOW
-
+class CvcRecognizer(EntityRecognizer):
     def __init__(self):
-        super().__init__(
-            supported_entity="CVC",
-            patterns=[Pattern("CVC", r"\b\d{3,4}\b", 0.4)],
-        )
+        super().__init__(supported_entities=["CVC"], name="CvcRecognizer")
+
+    def load(self):
+        pass
 
     def analyze(self, text: str, entities: List[str], nlp_artifacts: Optional[NlpArtifacts] = None,
                 regex_flags: Optional[int] = None) -> List[RecognizerResult]:
-        results = super().analyze(text, entities, nlp_artifacts, regex_flags)
-        out = []
-        text_lower = text.lower()
-        for r in results:
-            close = text_lower[max(0, r.start - self._CLOSE): r.end + self._CLOSE]
-            if any(w in close for w in _CVC_CONTEXT_WORDS):
-                score = 0.7
-            else:
-                far = text_lower[max(0, r.start - self._FAR): r.end + self._FAR]
-                if any(w in far for w in _CVC_CONTEXT_WORDS):
-                    score = 0.5
-                else:
-                    continue
-            r.score = score
-            out.append(r)
-        return out
+        return [RecognizerResult("CVC", start, end, 0.7)
+                for start, end in numeric_values(text, "CVC")]
