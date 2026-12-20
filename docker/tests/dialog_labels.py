@@ -48,6 +48,65 @@ def configured_callbacks():
 
 
 class DialogLabels(unittest.IsolatedAsyncioTestCase):
+    async def test_unchecked_outputs_and_ambiguous_sources_rejected(self):
+        from fastapi import HTTPException
+        from types import SimpleNamespace
+        files = self.callbacks[0].files
+        for result in ({"type":"code_interpreter_call", "outputs":[{"type":"image","url":"remote"}]},
+                       {"content":[{"type":"output_file", "file_id":"x", "file_data":"abc"}]},
+                       {"content":[{"type":"file", "file":{"file_data":"X"}, "file_url":"remote"}]},
+                       {"file":{"filename":"direct.txt", "file_data":"A"}}):
+            with self.assertRaises(HTTPException) as error:
+                await files.reply({}, SimpleNamespace(api_key="local"), {"output":[result]})
+            self.assertEqual(error.exception.status_code, 400)
+
+    async def test_structured_text_delivery_preserves_documents(self):
+        import base64
+        from types import SimpleNamespace
+        files = self.callbacks[0].files
+        original = {"csv":"id,contact\r\n1,User@example.ru\r\n", "json":'{"n":[1,2],"email":"User@example.ru"}'}
+        for ext, text in original.items():
+            parts = [{"type":"file","file":{"filename":"input."+ext,
+                      "file_data":base64.b64encode(text.encode()).decode()}}]
+            await files.request({"messages":[dict(role="user",content=parts)]}, SimpleNamespace(api_key="local"), False)
+            actual = parts[0]["text"]
+            expected = text.replace("User@example.ru", "<EMAIL_1>")
+            if ext == "json":
+                self.assertEqual(json.loads(actual), json.loads(expected))
+            else:
+                self.assertEqual(actual, expected)
+
+    async def test_native_file_shares_labels_and_only_restores_known_values(self):
+        import base64
+        from types import SimpleNamespace
+        from pii_documents.gateway import FileGateway
+        def part(text):
+            return dict(type="file", file={"filename": "User@example.ru.txt",
+                                           "file_data": base64.b64encode(text.encode()).decode()})
+        def read(item):
+            return base64.b64decode(item["file"]["file_data"].split(",")[-1]).decode()
+        with patch.dict(os.environ, {"PII_FILE_DELIVERY": "file"}):
+            files = FileGateway(self.callbacks[0])
+        auth = SimpleNamespace(api_key="local")
+        body = [dict(type="text", text="User@example.ru"), part("User@example.ru")]
+        data = {"messages": [dict(role="user", content=body)]}
+        await files.request(data, auth, False)
+        self.assertEqual(read(body[1]), "<EMAIL_1>")
+        self.assertEqual(body[0]["text"], read(body[1]))
+        self.assertEqual(body[1]["file"]["filename"], "document.txt")
+        reply = part("<EMAIL_1> and user@example.ru")
+        await files.reply(data, auth, {"choices":[{"message":{"content":[reply]}}]})
+        self.assertRegex(read(reply), r"^User@example.ru and <EMAIL_\d+>$")
+
+    async def test_file_chunks_are_never_passed_through(self):
+        from fastapi import HTTPException
+        from pii_documents.gateway import check_stream
+        check_stream({"choices":[{"delta":{"content":"OK"}}]})
+        for field in ({"content":[{"type":"file"}]}, {"images":[{"url":"opaque"}]},
+                      {"annotations":[{"file_id":"opaque"}]}):
+            with self.assertRaises(HTTPException):
+                check_stream({"choices":[{"delta":field}]})
+
     async def test_case_government_in_both_cases_and_warm_replay(self):
         import copy
         async def detected(guard, text, **kwargs):

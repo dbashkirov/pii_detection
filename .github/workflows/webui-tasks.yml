@@ -7,17 +7,21 @@ on:
       - docker/dialog_*.py
       - docker/litellm_config.yaml
       - docker/guardrail.Dockerfile
+      - docker/pii_documents/**
+      - docker/requirements-files.txt
       - docker/webui.Dockerfile
       - docker/docker-compose.yml
       - docker/tests/webui*
       - docker/tests/dialog_cache_gateway.py
       - .github/workflows/webui-tasks.yml
   push:
-    branches: [dev, master]
+    branches: [dev, master, codex/issue-11-files]
     paths:
       - docker/dialog_*.py
       - docker/litellm_config.yaml
       - docker/guardrail.Dockerfile
+      - docker/pii_documents/**
+      - docker/requirements-files.txt
       - docker/webui.Dockerfile
       - docker/docker-compose.yml
       - docker/tests/webui*

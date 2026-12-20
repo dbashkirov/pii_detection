@@ -3,7 +3,7 @@ name: PII regression tests
 on:
   pull_request:
   push:
-    branches: [dev, master]
+    branches: [dev, master, codex/issue-11-files]
 
 permissions:
   contents: read
@@ -29,6 +29,13 @@ jobs:
           docker compose run --rm --no-deps -T
           -v "$PWD/tests/dialog_cache_gateway.py:/tmp/dialog_cache_gateway.py:ro"
           --entrypoint python litellm /tmp/dialog_cache_gateway.py /app/litellm_config.yaml
+      - name: Check uploads, file caching and generated attachments through LiteLLM
+        working-directory: docker
+        run: >-
+          docker compose run --rm --no-deps -T
+          -v "$PWD/tests/files_gateway.py:/tmp/files_gateway.py:ro"
+          -e PYTHONPATH=/app
+          --entrypoint python litellm /tmp/files_gateway.py /app/litellm_config.yaml
 
   test:
     runs-on: ubuntu-latest
@@ -41,7 +48,14 @@ jobs:
           cache: pip
           cache-dependency-path: |
             docker/pii_service/requirements.txt
+            docker/requirements-files.txt
             tests/requirements.txt
+      - name: Provide the same PDF font as the gateway
+        run: |
+          if [ ! -f /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends fonts-dejavu-core
+          fi
       - name: Cache pinned model and benchmark
         uses: actions/cache@v5
         with:

@@ -95,6 +95,7 @@ services:
       - ./dialog_cache.py:/app/dialog_cache.py:ro
       - ./dialog_names.py:/app/dialog_names.py:ro
       - ./dialog_tasks.py:/app/dialog_tasks.py:ro
+      - ./pii_documents:/app/pii_documents:ro
       - name_registry:/var/lib/pii-names
     environment:
       - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY}
@@ -102,6 +103,11 @@ services:
       - PII_DIALOG_CACHE_TTL_SECONDS=${PII_DIALOG_CACHE_TTL_SECONDS:-900}
       - PII_NAME_REGISTRY=/var/lib/pii-names/store/assignments-v1.sqlite
       - PII_NAME_PSEUDONYMS=${PII_NAME_PSEUDONYMS:-1}
+      - PII_FILE_IMAGES=${PII_FILE_IMAGES:-block}
+      - PII_FILE_UNSUPPORTED=${PII_FILE_UNSUPPORTED:-block}
+      - PII_FILE_DELIVERY=${PII_FILE_DELIVERY:-text}
+      - PII_FILE_PROVIDER_BASE=${PII_FILE_PROVIDER_BASE:-}
+      - PII_FILE_PROVIDER_KEY=${PII_FILE_PROVIDER_KEY:-}
       - PII_MAX_NEW_CHARS=${PII_MAX_NEW_CHARS:-2000000}
       - PII_INPUT_TIMEOUT_SECONDS=${PII_INPUT_TIMEOUT_SECONDS:-120}
       - PII_TRUSTED_SYSTEM_PROMPT=${PII_TRUSTED_SYSTEM_PROMPT:-}

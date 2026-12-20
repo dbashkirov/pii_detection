@@ -18,6 +18,8 @@ from fastapi import HTTPException
 
 from dialog_tasks import WIRE_HEADER, decode_task, render_task
 from dialog_cache import process_cache
+from pii_documents.gateway import FileGateway, has_files, checked_stream
+from pii_documents.routes import install
 from dialog_names import NameBook, UnparsedLabel, local_governor, bank_words, contains_bound_marker, known_spans, replacements, scope_seed
 from litellm.types.utils import Delta, ModelResponse, ModelResponseStream
 from litellm.exceptions import GuardrailRaisedException
@@ -440,6 +442,10 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
             raise ValueError("pii_unsupported_call_types must be 'block' or 'allow'")
         self.pii_unsupported_call_types = pii_unsupported_call_types
         super().__init__(*args, **kwargs)
+        self.files = FileGateway(self)
+        proxy = sys.modules.get("litellm.proxy.proxy_server")
+        if getattr(proxy, "app", None) is not None:
+            install(proxy.app, self.files)
 
     # The generic dispatcher skips our route check on unmapped calls, even
     # when only input masking is enabled. Response settings must not select it.
@@ -448,17 +454,23 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         from litellm.proxy.utils import unified_guardrail
         # LiteLLM returns unmapped requests unchanged. Admit only routes we protect.
-        if call_type not in ("completion", "acompletion"):
+        documents = has_files(data)
+        responses = call_type in ("responses", "aresponses")
+        if call_type not in ("completion", "acompletion") and not (responses and documents):
             if self.pii_unsupported_call_types == "allow":
                 return data
             raise HTTPException(400, "PII gateway supports Chat Completions for text inference")
-        data["guardrail_to_apply"] = self
+        if not documents:
+            data["guardrail_to_apply"] = self
         work = _InputWork(int(os.getenv("PII_MAX_NEW_CHARS", "2000000")))
         context = _input_work.set(work)
         try:
             async with asyncio.timeout(float(os.getenv("PII_INPUT_TIMEOUT_SECONDS", "120"))):
-                work.arguments = self._tool_arguments(data.get("messages") or ())
-                result = await unified_guardrail.async_pre_call_hook(user_api_key_dict, cache, data, call_type)
+                if documents:
+                    result = await self.files.request(data, user_api_key_dict, responses)
+                else:
+                    work.arguments = self._tool_arguments(data.get("messages") or ())
+                    result = await unified_guardrail.async_pre_call_hook(user_api_key_dict, cache, data, call_type)
                 if work.arguments and isinstance(result, dict):
                     # The stock translator may skip a legacy function-only message.
                     await self._dialog_with_arguments({"texts": []}, result, work.arguments, None)
@@ -470,6 +482,11 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
             tokens = (result.get("metadata") or {}).get("pii_tokens")
             if isinstance(tokens, _NumberedTokens) and tokens.has_technical_marker:
                 result["messages"] = _with_marker_hint(result["messages"])
+        elif responses and documents:
+            tokens = (result.get("metadata") or {}).get("pii_tokens")
+            instructions = result.get("instructions") or ""
+            if isinstance(tokens, _NumberedTokens) and tokens.has_technical_marker and not instructions.endswith(_MARKER_HINT):
+                result["instructions"] = (instructions + "\n\n" + _MARKER_HINT).lstrip()
         return result
 
     def _tool_arguments(self, messages):
@@ -549,6 +566,7 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
             raise
 
     async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        await self.files.reply(data, user_api_key_dict, response)
         if self.apply_to_output:
             return await super().async_post_call_success_hook(data, user_api_key_dict, response)
         if not isinstance(response, ModelResponse):
@@ -625,6 +643,7 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
 
     async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
         from litellm.proxy.utils import ProxyLogging, unified_guardrail
+        response = checked_stream(response)
         # Native Chat Completions use our field-aware iterator. Retain the proxy's
         # provider-specific stream translation on endpoints such as /v1/messages.
         if (user_api_key_dict is not None and not self.mask_response_content
