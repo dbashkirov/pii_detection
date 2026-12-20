@@ -3,7 +3,7 @@ name: Live PII service
 on:
   pull_request:
   push:
-    branches: [dev, master]
+    branches: [dev, master, codex/issue-11-files]
   schedule:
     - cron: '21 3 * * 1'
   workflow_dispatch:
@@ -21,7 +21,7 @@ jobs:
         run: |
           docker build -f docker/pii_service/Dockerfile -t pii-service:integration .
           docker build -f docker/guardrail.Dockerfile -t pii-gateway:integration docker
-      - name: Verify real name and contact round trips under a memory limit
+      - name: Verify chat and file round trips with the real detector under a memory limit
         if: github.event_name == 'pull_request' || github.event_name == 'push'
         run: python3 docker/tests/issue8_resources.py pii-service:integration --single 50000 --gateway-image pii-gateway:integration
       - name: Measure memory growth and concurrent million-character documents
