@@ -34,7 +34,8 @@ _SPECIFIC: list[tuple[re.Pattern, float]] = [
 
 # Candidate separators may be part of a token. Equals is padding only at the end.
 _CAND_RE = re.compile(r"[A-Za-z0-9+/_-]+(?:\.[A-Za-z0-9+/_-]+)*={0,2}")
-_FIELD = r"(?:api(?:[ _-]?(?:key|token|ключ))?|ключ(?: api)?|токен|token|secret|password|passphrase|пароль)"
+_SECRET_FIELD = r"(?:api[ _-]?(?:key|token|ключ)|ключ(?: api)?|токен|token|секрет|secret|password|passphrase|пароль)"
+_FIELD = rf"(?:{_SECRET_FIELD}|api)"
 _VALUE_LABEL = re.compile(rf"""\b(?:{_FIELD}["']?[ \t]*[:=]|bearer\b)[ \t]*["']?\Z""", re.I)
 _QUOTED = re.compile(rf"""\b(?P<field>{_FIELD})["']?[ \t]*[:=][ \t]*(?:"((?:\\[^\r\n]|[^"\\\r\n])+)"|'((?:\\[^\r\n]|[^'\\\r\n])+)')""", re.I)
 URI_PASSWORD = re.compile(r"""(?<=[a-z0-9+.%-])://[^\s/@:?#]+:([^\s/@?#]+)@(?=[\w\[])""", re.I)
@@ -48,19 +49,24 @@ _CAMEL_WORDS = re.compile(r"(?:[a-z]+\.)*[A-Za-z][a-z]+(?:[A-Z][a-z]{2,}){2,}(?:
 _HASH_LENGTHS = {32, 40, 56, 64, 96, 128}
 _HEX_RE = re.compile(r'[0-9a-fA-F]+')
 _HASH_LABEL = (
-    r'(?:md5|sha(?:1|224|256|384|512)|digest|checksum|commit|hash|'
+    r'(?:(?P<algorithm>md5|sha(?:1|224|256|384|512))|digest|checksum|commit|hash|'
     r'коммит(?:а|у|ом|е)?|х[эе]ш(?:а|у|ем|е)?)'
     r'(?:[ \t]+(?:образа|файла|коммита))?'
 )
 _HASH_BEFORE = re.compile(rf'\b{_HASH_LABEL}[ \t]*:?[ \t]*\Z', re.IGNORECASE)
 _HASH_AFTER = re.compile(rf'[ \t]*\([ \t]*{_HASH_LABEL}[ \t]*\)', re.IGNORECASE)
+_SECRET_BEFORE_ALGORITHM = re.compile(
+    rf'\b(?:{_SECRET_FIELD}|key|bearer)\b[^.!?;\n:=@]{{0,40}}[:=]?[ \t]*\Z', re.I)
 
 
-def _is_labelled_hash(text: str, start: int, end: int) -> bool:
+def _is_technical_hash(text: str, start: int, end: int) -> bool:
     if end - start not in _HASH_LENGTHS or not _HEX_RE.fullmatch(text, start, end):
         return False
-    return bool(_HASH_BEFORE.search(text, max(0, start - 40), start)
-                or _HASH_AFTER.match(text, end))
+    label = _HASH_BEFORE.search(text, max(0, start - 40), start)
+    if label and label["algorithm"]:
+        # "token: sha256:…" supplies a secret. A nearby mention alone is weaker.
+        return not _SECRET_BEFORE_ALGORITHM.search(text, max(0, start - 65), label.start())
+    return bool(label or _HASH_AFTER.match(text, end))
 
 _NO_CTX = (3.5, 32)  # (min_entropy, min_len) без контекста
 _CTX = (3.3, 16)  # с контекстом
@@ -121,10 +127,8 @@ class TokenRecognizer(EntityRecognizer):
             entropy, length = _CTX if context else _NO_CTX
             if len(candidate) < length or _entropy(candidate) < entropy:
                 continue
-            if _is_labelled_hash(text, start, end) and not labelled:
-                # A digest algorithm may qualify the explicitly named signing secret.
-                if not re.search(r"\b(?:секрет|secret|key|ключ)\b[^.!?;\n:]{0,40}\Z", before.rstrip(": "), re.I):
-                    continue
+            if not labelled and _is_technical_hash(text, start, end):
+                continue
             add((start, end), 0.90 if labelled else 0.75 if context else 0.65)
 
         for span in numeric_values(text, "TOKEN"):

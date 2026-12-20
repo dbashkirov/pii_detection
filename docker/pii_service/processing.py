@@ -38,7 +38,7 @@ class Processing:
             while not waiter.done():
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
-                    raise HTTPException(503, "PII queue timed out")
+                    raise HTTPException(503, "PII queue timed out", headers={"X-PII-Error": "queue_timeout"})
                 await asyncio.wait({waiter}, timeout=min(remaining, 0.1))
                 if await request.is_disconnected():
                     raise HTTPException(499, "Client disconnected")
@@ -83,7 +83,8 @@ class AdmissionMiddleware:
         if reserved > limits.body_limit:
             return await JSONResponse({"detail": "PII request body too large"}, 413)(scope, receive, send)
         if limits.admitted >= limits.request_limit or limits.reserved + reserved > limits.byte_budget:
-            return await JSONResponse({"detail": "PII service is busy"}, 503)(scope, receive, send)
+            response = JSONResponse({"detail": "PII service is busy"}, 503, headers={"X-PII-Error": "busy"})
+            return await response(scope, receive, send)
 
         limits.admitted += 1
         limits.reserved += reserved

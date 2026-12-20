@@ -38,10 +38,12 @@ class _InputWork:
 
 
 _input_work = ContextVar("pii_input_work", default=None)
-_OTHER_TEXT_CALLS = frozenset({
-    "text_completion", "atext_completion", "responses", "aresponses", "anthropic_messages",
-    "embedding", "aembedding", "moderation", "amoderation", "generate_content", "agenerate_content",
-})
+_SERVICE_UNAVAILABLE = "Сервис проверки персональных данных недоступен"
+_SERVICE_ERRORS = {
+    "busy": "Сервис проверки персональных данных занят. Повторите запрос позже.",
+    "queue_timeout": "Истекло время ожидания в очереди на проверку персональных данных.",
+    "not_ready": "Сервис проверки персональных данных запускается. Повторите запрос позже.",
+}
 _MARKER_HINT = ("Если упоминаешь данные, заменённые меткой в угловых скобках, "
                 "скопируй метку целиком со скобками, сохрани её буквы, цифры и знаки.")
 
@@ -439,15 +441,14 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
         self.pii_unsupported_call_types = pii_unsupported_call_types
         super().__init__(*args, **kwargs)
 
-    @property
-    def use_native_lifecycle_hooks(self):
-        # A custom Presidio integration is registered as one input/output callback.
-        # Its generic response translator never visits a reasoning-only choice.
-        return bool(self.output_parse_pii and not self.apply_to_output)
+    # The generic dispatcher skips our route check on unmapped calls, even
+    # when only input masking is enabled. Response settings must not select it.
+    use_native_lifecycle_hooks = True
 
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         from litellm.proxy.utils import unified_guardrail
-        if call_type in _OTHER_TEXT_CALLS:
+        # LiteLLM returns unmapped requests unchanged. Admit only routes we protect.
+        if call_type not in ("completion", "acompletion"):
             if self.pii_unsupported_call_types == "allow":
                 return data
             raise HTTPException(400, "PII gateway supports Chat Completions for text inference")
@@ -456,8 +457,7 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
         context = _input_work.set(work)
         try:
             async with asyncio.timeout(float(os.getenv("PII_INPUT_TIMEOUT_SECONDS", "120"))):
-                if call_type in ("completion", "acompletion"):
-                    work.arguments = self._tool_arguments(data.get("messages") or ())
+                work.arguments = self._tool_arguments(data.get("messages") or ())
                 result = await unified_guardrail.async_pre_call_hook(user_api_key_dict, cache, data, call_type)
                 if work.arguments and isinstance(result, dict):
                     # The stock translator may skip a legacy function-only message.
@@ -466,7 +466,7 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
             raise HTTPException(504, "PII input processing timed out") from None
         finally:
             _input_work.reset(context)
-        if isinstance(result, dict) and call_type in ("completion", "acompletion") and result.get("messages"):
+        if isinstance(result, dict) and result.get("messages"):
             tokens = (result.get("metadata") or {}).get("pii_tokens")
             if isinstance(tokens, _NumberedTokens) and tokens.has_technical_marker:
                 result["messages"] = _with_marker_hint(result["messages"])
@@ -539,15 +539,18 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
                     if cause.status == 504:
                         raise HTTPException(504, "Истекло время проверки персональных данных") from None
                     if cause.status >= 500:
-                        raise HTTPException(503, "Сервис проверки персональных данных недоступен") from None
+                        reason = (cause.headers or {}).get("X-PII-Error") if cause.status == 503 else None
+                        raise HTTPException(503, _SERVICE_ERRORS.get(reason, _SERVICE_UNAVAILABLE)) from None
                 if isinstance(cause, (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError)):
-                    raise HTTPException(503, "Сервис проверки персональных данных недоступен") from None
+                    raise HTTPException(503, _SERVICE_UNAVAILABLE) from None
                 if isinstance(cause, TimeoutError):
                     raise HTTPException(504, "Истекло время проверки персональных данных") from None
                 cause = cause.__cause__
             raise
 
     async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        if self.apply_to_output:
+            return await super().async_post_call_success_hook(data, user_api_key_dict, response)
         if not isinstance(response, ModelResponse):
             # Preserve endpoint-specific translation for non-Chat-Completions APIs.
             from litellm.proxy.utils import unified_guardrail

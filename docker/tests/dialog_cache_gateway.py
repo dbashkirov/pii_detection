@@ -152,9 +152,23 @@ def check_tool_history(turn, provider):
 
 
 def check_unsupported_text_route(gateway, embeddings, allow):
+    headers = {"Authorization": "Bearer sk-local-fixture", "Content-Type": "application/json"}
+    if not allow:
+        for path, body in (
+            ("/v1/search", {"query": NAME, "search_tool_name": "demo"}),
+            ("/v1/vector_stores/vs_demo/search", {"query": NAME}),
+        ):
+            request = Request(gateway + path, data=json.dumps(body).encode(), headers=headers)
+            try:
+                urlopen(request, timeout=15)
+            except HTTPError as exc:
+                error = exc.read()
+                assert exc.code == 400 and b"Chat Completions" in error, (path, exc.code, error)
+            else:
+                raise AssertionError(f"Unprotected search request: {path}")
     req = Request(gateway + "/v1/embeddings", data=json.dumps({
         "model": "demo", "input": [NAME], "encoding_format": "float"}).encode(),
-                  headers={"Authorization": "Bearer sk-local-fixture", "Content-Type": "application/json"})
+                  headers=headers)
     if allow:
         with urlopen(req, timeout=15) as reply:
             assert json.load(reply)["data"][0]["embedding"] == [0.25, 0.75]
@@ -190,6 +204,12 @@ def run(config_path, allow_unsupported=False):
                              data=[dict(object="embedding", index=0, embedding=[0.25, 0.75])])
             elif self.path == "/analyze":
                 text = data["text"]
+                if text == "queue-full":
+                    self.send_response(503)
+                    self.send_header("X-PII-Error", "busy")
+                    self.end_headers()
+                    self.wfile.write(b"internal diagnostic")
+                    return
                 checks.append(text)
                 value = []
                 for target in (NAME, "Сидоровой Анны Викторовны", "Петрову Ивану Сергеевичу",
@@ -314,6 +334,15 @@ def run(config_path, allow_unsupported=False):
                 turn([{"role": "user", "content": NAME}], "chat-with-allow")
                 assert checks == [NAME] and NAME not in provider[-1][0]["content"]
                 return
+            if not os.getenv("PII_LIVE_ANALYZER"):
+                try:
+                    turn([{"role": "user", "content": "queue-full"}], "busy")
+                except HTTPError as exc:
+                    error = json.load(exc)["error"]["message"]
+                    assert exc.code == 503 and "занят" in error and "internal diagnostic" not in error, error
+                else:
+                    raise AssertionError("Overloaded PII service did not stop inference")
+                assert not provider
             sys.path.insert(0, str(config_path.parent))
             from dialog_tasks import encode_task
             check_new_work_budget(turn, provider, checks)

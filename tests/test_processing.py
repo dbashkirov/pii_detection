@@ -180,6 +180,15 @@ def test_unbroken_text_preserves_email_across_hard_cut(service, cut):
     assert max(map(len, probe.windows)) <= 48 + 2 * 16
 
 
+@pytest.mark.parametrize("endpoint", ["/health", "/analyze", "/anonymize"])
+def test_not_ready_has_a_machine_readable_reason(service, monkeypatch, endpoint):
+    monkeypatch.setattr("docker.pii_service.main._detector", None)
+    client, _ = service
+    response = client.get(endpoint) if endpoint == "/health" else client.post(endpoint, json={"text": "test"})
+    assert response.status_code == 503
+    assert response.headers["X-PII-Error"] == "not_ready"
+
+
 def test_queue_times_out_and_recovers(service):
     client, probe = service
     probe.resume.clear()
@@ -192,6 +201,7 @@ def test_queue_times_out_and_recovers(service):
             probe.resume.set()
         assert first.result().status_code == 200
     assert response.status_code == 503
+    assert response.headers["X-PII-Error"] == "queue_timeout"
     assert probe.windows == ["первый"]
     assert client.post("/analyze", json={"text": "дальше"}).status_code == 200
 
@@ -206,7 +216,9 @@ def test_byte_budget_blocks_large_peer_but_allows_small_peer(service):
         first = pool.submit(client.post, "/analyze", content=body, headers=headers)
         try:
             assert probe.entered.wait(3)
-            assert client.post("/analyze", content=body, headers=headers).status_code == 503
+            response = client.post("/analyze", content=body, headers=headers)
+            assert response.status_code == 503
+            assert response.headers["X-PII-Error"] == "busy"
             assert client.post("/analyze", json={"text": "small"}).status_code == 200
         finally:
             probe.resume.set()

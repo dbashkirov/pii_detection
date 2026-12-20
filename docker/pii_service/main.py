@@ -84,13 +84,17 @@ app.add_middleware(AdmissionMiddleware)
 
 # ── Endpoints ────────────────────────────────────────────────────────────────
 
+def _require_detector():
+    if _detector is None:
+        raise HTTPException(503, "Детектор не готов", headers={"X-PII-Error": "not_ready"})
+
+
 @app.get("/health")
 def health():
     """Healthcheck для docker-compose depends_on.
     Возвращает 503 пока детектор не загружен.
     """
-    if _detector is None:
-        raise HTTPException(503, detail="Детектор инициализируется, подождите")
+    _require_detector()
     return {"status": "ok", "detector_ready": True}
 
 
@@ -101,8 +105,7 @@ async def analyze(req: AnalyzeRequest, request: Request):
     LiteLLM отправляет: {"text": "...", "language": "en", "entities": [...]}
     Возвращает список обнаруженных сущностей с позициями и score.
     """
-    if _detector is None:
-        raise HTTPException(503, detail="Детектор не готов")
+    _require_detector()
 
     processing = request.app.state.processing
     async with processing.slot(request):
@@ -137,8 +140,7 @@ async def anonymize(req: AnonymizeRequest, request: Request):
     Если analyzer_results переданы — используем их напрямую без повторного анализа.
     Если нет — запускаем полный пайплайн.
     """
-    if _detector is None:
-        raise HTTPException(503, detail="Детектор не готов")
+    _require_detector()
 
     processing = request.app.state.processing
     results = req.analyzer_results

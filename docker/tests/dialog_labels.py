@@ -107,6 +107,15 @@ class DialogLabels(unittest.IsolatedAsyncioTestCase):
         text = "pii-webui-task/v1\nЧто значит эта строка?"
         self.assertEqual(await self.apply([text], {"model":"echo"}, "request"), [text])
 
+    async def test_explicit_output_scanning_masks_new_values_without_input_labels(self):
+        from litellm.types.utils import ModelResponse
+
+        guard = self.callbacks[0]
+        response = ModelResponse(choices=[{"message": {"role": "assistant", "content": ENGINEER}}])
+        with patch.object(guard, "apply_to_output", True), patch.object(guard, "output_parse_pii", False):
+            result = await guard.async_post_call_success_hook({}, None, response)
+        self.assertEqual(result.choices[0].message.content, "<NAME>")
+
     async def test_roles_and_repeated_mentions_round_trip(self):
         data = {"model": "echo"}
         originals = [f"Руководитель проекта — {LEAD}.", "Понял.",
@@ -684,6 +693,21 @@ class DialogCacheContracts(unittest.IsolatedAsyncioTestCase):
 
 
 class DialogTransport(unittest.IsolatedAsyncioTestCase):
+    async def test_unmapped_routes_are_blocked_before_provider_dispatch(self):
+        from fastapi import HTTPException
+        from litellm.proxy.utils import ProxyLogging
+
+        guard = configured_callbacks()[0]
+        proxy = ProxyLogging(user_api_key_cache=None)
+        # LiteLLM chooses between the native and generic hook on each dispatch.
+        for restore, scan_output in ((True, False), (False, False), (False, True)):
+            guard.output_parse_pii, guard.apply_to_output = restore, scan_output
+            with self.subTest(restore=restore, scan_output=scan_output):
+                with self.assertRaises(HTTPException) as error:
+                    await proxy._execute_guardrail_hook(
+                        guard, "pre_call", {"query": ENGINEER}, None, "future_inference_api")
+                self.assertEqual(error.exception.status_code, 400)
+
     async def test_input_deadline_cancels_waiting_policy_before_inference(self):
         from fastapi import HTTPException
         from litellm.proxy.utils import unified_guardrail
@@ -709,7 +733,8 @@ class DialogTransport(unittest.IsolatedAsyncioTestCase):
         from fastapi import HTTPException
 
         async def service(request):
-            return web.Response(status=int(request.match_info["status"]), text="private diagnostic")
+            return web.Response(status=int(request.match_info["status"]), text="private diagnostic",
+                                headers={"X-PII-Error": reason} if reason else {})
 
         app = web.Application()
         app.router.add_post("/{status}/analyze", service)
@@ -719,12 +744,22 @@ class DialogTransport(unittest.IsolatedAsyncioTestCase):
         await web.TCPSite(runner, "127.0.0.1", 0).start()
         guard = configured_callbacks()[0]
         self.addAsyncCleanup(guard._close_http_session)
-        for status, expected in ((503, 503), (500, 503), (504, 504), (413, 413)):
-            with self.subTest(status=status):
+        for status, expected, reason, hint in (
+            (503, 503, "busy", "занят"),
+            (503, 503, "queue_timeout", "ожидания"),
+            (503, 503, "not_ready", "запускается"),
+            (503, 503, "private unknown", "недоступен"),
+            (503, 503, None, "недоступен"),
+            (500, 503, "busy", "недоступен"),
+            (504, 504, None, "время"),
+            (413, 413, None, "велик"),
+        ):
+            with self.subTest(status=status, reason=reason):
                 guard.presidio_analyzer_api_base = f"http://127.0.0.1:{runner.addresses[0][1]}/{status}/"
                 with self.assertRaises(HTTPException) as error:
                     await guard.apply_guardrail({"texts": ["private"]}, {}, "request")
                 self.assertEqual(error.exception.status_code, expected)
+                self.assertIn(hint, error.exception.detail)
                 self.assertNotIn("private", str(error.exception.detail))
 
     async def test_unavailable_analyzer_fails_closed_during_dns(self):
