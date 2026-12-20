@@ -1,0 +1,102 @@
+{
+  "ADDRESS": {
+    "domain/del_005": [1, 0],
+    "domain/del_062": [1, 1],
+    "domain/del_068": [1, 1],
+    "domain/dialog_015": [1, 0],
+    "domain/dialog_024": [1, 0],
+    "domain/dialog_061": [1, 0],
+    "domain/dialog_073": [1, 0],
+    "domain/dialog_083": [3, 1],
+    "domain/dialog_097": [2, 0],
+    "domain/dialog_098": [1, 0],
+    "domain/hr_019": [0, 1],
+    "domain/hr_059": [0, 1],
+    "domain/hr_073": [0, 1],
+    "domain/re_001": [1, 0],
+    "domain/re_028": [1, 1],
+    "domain/s_auto_069": [0, 1],
+    "domain/s_auto_096": [0, 1],
+    "domain/st_016": [1, 1],
+    "domain/st_062": [1, 0],
+    "entity/addr_006": [1, 1],
+    "entity/addr_010": [1, 1],
+    "entity/addr_014": [1, 1],
+    "entity/addr_022": [1, 1],
+    "entity/addr_024": [0, 1],
+    "entity/addr_026": [1, 1],
+    "entity/addr_027": [1, 1],
+    "entity/addr_029": [0, 1],
+    "entity/addr_031": [1, 1],
+    "entity/addr_035": [0, 1],
+    "entity/addr_040": [0, 1],
+    "entity/addr_043": [1, 1],
+    "entity/addr_045": [0, 1],
+    "entity/addr_048": [0, 1],
+    "entity/addr_049": [0, 1],
+    "entity/addr_054": [0, 1],
+    "entity/addr_057": [1, 1],
+    "entity/addr_059": [0, 1],
+    "entity/addr_061": [1, 1],
+    "entity/addr_065": [0, 1],
+    "entity/addr_070": [0, 1],
+    "entity/inn_068": [1, 0],
+    "entity/passport_036": [1, 0],
+    "entity/snils_056": [1, 0],
+    "entity/snils_067": [1, 0]
+  },
+  "BANK_CARD_NUMBER": {
+    "domain/st_100": [1, 0]
+  },
+  "CVC": {
+    "entity/cvc_027": [0, 1],
+    "entity/cvc_049": [0, 1],
+    "entity/cvc_060": [0, 1]
+  },
+  "EMAIL": {
+    "domain/ss_009": [0, 1]
+  },
+  "INN": {
+    "domain/st_089": [0, 1],
+    "domain/st_091": [0, 1]
+  },
+  "NAME": {
+    "domain/bank_093": [0, 1],
+    "domain/del_005": [0, 1],
+    "domain/hr_020": [1, 0],
+    "domain/hr_068": [0, 1],
+    "domain/hr_071": [0, 1],
+    "domain/hr_090": [0, 1],
+    "domain/hr_095": [0, 1],
+    "domain/hr_097": [0, 1],
+    "domain/hr_100": [0, 1],
+    "domain/re_014": [1, 1],
+    "domain/s_auto_002": [1, 0],
+    "domain/s_auto_025": [1, 0],
+    "domain/s_auto_059": [0, 1],
+    "domain/s_auto_073": [0, 1],
+    "domain/s_auto_086": [0, 1],
+    "domain/s_auto_095": [0, 1],
+    "domain/st_069": [0, 1],
+    "domain/st_070": [0, 1],
+    "domain/st_084": [0, 1],
+    "entity/addr_022": [1, 0],
+    "entity/name_048": [1, 1],
+    "entity/name_052": [1, 1]
+  },
+  "OGRNIP": {
+    "domain/re_099": [0, 1],
+    "domain/st_100": [0, 1]
+  },
+  "PASSPORT_NUMBER": {
+    "domain/hr_069": [1, 0],
+    "domain/st_061": [0, 1],
+    "entity/passport_022": [0, 1],
+    "entity/passport_058": [0, 1],
+    "entity/passport_062": [0, 1]
+  },
+  "PHONE_NUMBER": {
+    "domain/dialog_100": [2, 0],
+    "domain/st_016": [0, 1]
+  }
+}

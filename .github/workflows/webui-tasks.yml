@@ -1,0 +1,37 @@
+name: WebUI task integration
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - docker/dialog_*.py
+      - docker/litellm_config.yaml
+      - docker/guardrail.Dockerfile
+      - docker/webui.Dockerfile
+      - docker/docker-compose.yml
+      - docker/tests/webui*
+      - docker/tests/dialog_cache_gateway.py
+      - .github/workflows/webui-tasks.yml
+  push:
+    branches: [dev, master]
+    paths:
+      - docker/dialog_*.py
+      - docker/litellm_config.yaml
+      - docker/guardrail.Dockerfile
+      - docker/webui.Dockerfile
+      - docker/docker-compose.yml
+      - docker/tests/webui*
+      - docker/tests/dialog_cache_gateway.py
+      - .github/workflows/webui-tasks.yml
+
+permissions:
+  contents: read
+
+jobs:
+  webui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check WebUI task requests at the inference boundary
+        run: docker compose -f docker/tests/webui.compose.yml up --build --abort-on-container-exit --exit-code-from gateway
