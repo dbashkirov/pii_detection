@@ -8,6 +8,7 @@ import tempfile
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
+from litellm.exceptions import BlockedPiiEntityError
 from starlette.datastructures import UploadFile
 
 from .contracts import Reject
@@ -30,6 +31,10 @@ async def checked(action):
     except Reject as exc:
         log.warning("pii_file action=%s denied=%s status=%s", action, exc.reason, exc.status)
         raise HTTPException(exc.status, exc.reason) from None
+    except BlockedPiiEntityError:
+        # The prompt accompanying a file goes through LiteLLM's text guard.
+        log.warning("pii_file action=%s denied=blocked_entity status=400", action)
+        raise HTTPException(400, "blocked_entity") from None
     except TimeoutError:
         raise HTTPException(504, "file_timeout") from None
     except HTTPException:

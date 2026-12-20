@@ -136,6 +136,7 @@ def check(client):
     assert analyses.count(EMAIL) == 1, analyses
     assert upload(TOKEN).status_code == 400
     chat(part(TOKEN), 400)
+    chat(part("Public note"), 400, TOKEN)
     chat(part(EMAIL, "x.exe"), 415)
     chat({"file_data": "!!!", "filename": "x.txt"}, 400)
     chat({"file_id": "file-unknown"}, 404)
@@ -153,9 +154,14 @@ def check(client):
     for ext, attachment in fixtures(TOKEN).items():
         chat(attachment, 400)
     print("All seven issue formats and code, MASK, cache and BLOCK OK", flush=True)
-    def responses(prompt):
+    def responses(prompt, attachment=EMAIL):
         return client.post("/v1/responses", json={"model":"demo","input":[{"role":"user","content":[
-            {"type":"input_text","text":prompt}, {"type":"input_file",**part(EMAIL)}]}]})
+            {"type":"input_text","text":prompt}, {"type":"input_file",**part(attachment)}]}]})
+    before = len(calls)
+    assert responses(TOKEN, "Public note").status_code == 400
+    assert responses("Q" * 65, "X" * 64).status_code == 413
+    assert len(calls) == before
+    print("Mixed requests enforce BLOCK and a shared character budget OK", flush=True)
     result = responses("read")
     assert result.status_code == 200, (result.status_code, result.text[:500])
     sent = json.dumps(calls[-1])
@@ -200,7 +206,7 @@ def run():
         settings.write_text(yaml.safe_dump(config))
         env = dict(os.environ, PYTHONPATH=str(config_path.parent), LITELLM_LOCAL_MODEL_COST_MAP="True",
                    LITELLM_MASTER_KEY=KEY, PII_NAME_REGISTRY=str(Path(work)/"names.db"),
-                   PII_FILE_STORE=work + "/files", PII_FILE_PROVIDER_BASE=base+"/v1",
+                   PII_FILE_STORE=work + "/files", PII_FILE_PROVIDER_BASE=base+"/v1", PII_MAX_NEW_CHARS="128",
                    PII_FILE_PROVIDER_KEY="sk-fake", PYTHONUNBUFFERED="1")
         for key in ("DATABASE_URL","DIRECT_URL"):
             env.pop(key,None)

@@ -538,12 +538,16 @@ class DialogPresidio(OPTIONAL_PresidioPIIMasking):
         async with super()._get_session_iterator() as session:
             yield _PresidioConnection(session)
 
-    async def check_pii(self, text, *args, **kwargs):
+    async def analyze_text(self, text, presidio_config, request_data):
+        # Both prompts and extracted files reach this point on cache misses.
         work = _input_work.get()
         if work is not None:
             work.remaining -= len(text)
             if work.remaining < 0:
                 raise HTTPException(413, "PII input exceeds the per-request analysis budget")
+        return await super().analyze_text(text=text, presidio_config=presidio_config, request_data=request_data)
+
+    async def check_pii(self, text, *args, **kwargs):
         try:
             return await super().check_pii(text, *args, **kwargs)
         except Exception as exc:

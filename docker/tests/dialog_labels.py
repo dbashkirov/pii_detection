@@ -488,6 +488,29 @@ class DialogLabels(unittest.IsolatedAsyncioTestCase):
 
 
 class DialogCacheContracts(unittest.IsolatedAsyncioTestCase):
+    async def test_files_and_prompt_share_new_analysis_budget(self):
+        import base64
+        from fastapi import HTTPException
+        from types import SimpleNamespace
+
+        async def submit(text, prompt):
+            payload = base64.b64encode(text.encode()).decode()
+            parts = [dict(type="text", text=prompt),
+                     dict(type="file", file=dict(filename="memo.txt", file_data=payload))]
+            request = dict(model="echo", messages=[dict(role="user", content=parts)])
+            await self.guard.async_pre_call_hook(SimpleNamespace(api_key="local"), None, request, "acompletion")
+
+        with patch.dict(os.environ, {"PII_MAX_NEW_CHARS": "10"}):
+            await submit("письмо", "тема")  # Exactly ten Unicode characters.
+            self.calls.clear()
+            with self.assertRaises(HTTPException) as error:
+                await submit("записка", "ответ")
+            self.assertEqual(error.exception.status_code, 413)
+            self.assertEqual(self.calls, ["записка"])
+            self.calls.clear()
+            await submit("письмо", "обсуждение")
+            self.assertEqual(self.calls, ["обсуждение"])
+
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {"PII_NAME_PSEUDONYMS": "0"}))
         self.guard = configured_callbacks()[0]
